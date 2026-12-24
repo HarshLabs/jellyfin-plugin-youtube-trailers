@@ -73,9 +73,11 @@ Both paths feed one background queue that respects **max concurrent builds**, so
 a first-time sweep of a large library can't swamp the server. A build slot covers
 the yt-dlp lookup as well as the ffmpeg remux. Someone opening a trailer never
 waits behind background work: viewers have their own lane, and a queued trailer a
-viewer asks for moves to the front. Automatic caching stops when the cache is
-within a tenth of its size limit, and the limit is enforced as the cache grows
-(least recently used first), not only by the nightly prune.
+viewer asks for moves to the front. So "max concurrent builds" bounds background
+work; trailers being opened run beside it, up to the same number again (at least
+2). The library sweep stops when the cache is within a tenth of its size limit,
+and the limit is enforced as the cache grows (least recently used first), not
+only by the nightly prune.
 
 ## Limits and self-protection
 

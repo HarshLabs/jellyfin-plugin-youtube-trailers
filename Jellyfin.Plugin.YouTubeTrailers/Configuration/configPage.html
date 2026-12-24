@@ -833,7 +833,7 @@
                     <div class="ytt-form-row">
                         <div class="ytt-label">
                             <span class="ytt-label-name">Max concurrent builds</span>
-                            <span class="ytt-label-help">Server-side trailer builds running at once. Requires a server restart to take effect. <span id="yttConcurrencyHint" style="color:#7fb3ff;"></span></span>
+                            <span class="ytt-label-help">Background trailer builds (library caching, prewarms) running at once. Trailers someone is opening run beside these in their own lane, so they never wait behind background work. <span id="yttConcurrencyHint" style="color:#7fb3ff;"></span></span>
                         </div>
                         <input id="MaxConcurrentBuilds" type="number" class="ytt-input" min="1" max="16" />
                     </div>

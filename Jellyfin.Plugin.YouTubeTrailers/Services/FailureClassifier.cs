@@ -40,7 +40,7 @@ public static class FailureClassifier
 {
     private static readonly string[] BotCheck =
     [
-        "confirm you're not a bot", "try again later", "rate-limited by youtube", "captcha challenge",
+        "confirm you're not a bot", "content isn't available, try again later", "rate-limited by youtube", "captcha challenge",
         "http error 429", "too many requests",
     ];
 
@@ -64,6 +64,8 @@ public static class FailureClassifier
 
     private static readonly string[] Extractor =
     [
+        // What YouTube answers a client version it has retired: looks like a dead video, is a stale yt-dlp.
+        "not available on this app", "watch on the latest version of youtube",
         "unable to extract", "nsig extraction failed", "signature extraction failed", "player response",
         "precondition check failed", "needs to be reloaded", "requested format is not available",
         "http error 403", "403 forbidden", "failed to extract",
@@ -87,8 +89,8 @@ public static class FailureClassifier
         if (Has(text, BotCheck)) { return FailureClass.BotCheck; }
         if (Has(text, Restricted)) { return FailureClass.Restricted; }
         if (Has(text, Live)) { return FailureClass.Live; }
-        if (Has(text, Gone)) { return FailureClass.Gone; }
         if (Has(text, Extractor)) { return FailureClass.Extractor; }
+        if (Has(text, Gone)) { return FailureClass.Gone; }
         if (Has(text, Network)) { return FailureClass.Network; }
         return FailureClass.Other;
     }

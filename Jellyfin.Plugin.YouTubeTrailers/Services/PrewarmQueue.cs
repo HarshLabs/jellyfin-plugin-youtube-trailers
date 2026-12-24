@@ -48,7 +48,6 @@ public sealed class PrewarmQueue : IHostedService
     private CancellationTokenSource? _stopping;
     private Task? _worker;
     private long _processed;
-    private DateTime _lastCapNotice;
     private long _dropped;
 
     public PrewarmQueue(TrailerResolver resolver, ILibraryManager libraryManager, ILogger<PrewarmQueue> logger)
@@ -235,19 +234,6 @@ public sealed class PrewarmQueue : IHostedService
         if (entry.VideoId is not null)
         {
             await BuildAsync(entry.VideoId, entry.Label, entry.Source, ct).ConfigureAwait(false);
-            return;
-        }
-
-        // Automatic caching stops near the size limit: past it every new trailer would
-        // evict another one, only to be fetched again later.
-        if (_resolver.CacheNearCap())
-        {
-            if (DateTime.UtcNow - _lastCapNotice > TimeSpan.FromHours(6))
-            {
-                _lastCapNotice = DateTime.UtcNow;
-                _logger.LogInformation(
-                    "[YouTubeTrailers] The trailer cache is at its size limit; new media is not cached automatically until space frees up. Trailers are still built when someone opens them.");
-            }
             return;
         }
 

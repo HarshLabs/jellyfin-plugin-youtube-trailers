@@ -57,9 +57,20 @@ echo "== B4 resolves are bounded (25 prewarms from a non-admin)"
 for i in $(seq 10 34); do curl -s -o /dev/null -X POST "$B/Trailers/sleep0000$i/prewarm?ApiKey=$USR" & done; wait; sleep 4
 atmost "yt-dlp processes at once" "$(procs "$YT")" 6
 check "all 25 are queued, none dropped" "$(admin jobs | jq 'len(d["Active"])')" 25
-echo "== B16 a viewer does not wait behind them"
-S=$(date +%s); check "viewer's trailer while 25 background builds wait" "$(code "/Trailers/normal00002/main.m3u8?ApiKey=$ADM" "" 20)" 200; atmost "seconds the viewer waited" "$(( $(date +%s) - S ))" 6
 post jobs/cancel-all; sleep 3
+
+echo "== B16 a viewer does not wait behind a background build"
+cfg MaxConcurrentBuilds=1
+curl -s -o /dev/null -X POST "$B/Trailers/gopvar00002/prewarm?ApiKey=$USR"; sleep 5   # a slow background build now holds the only slot
+S=$(date +%s); check "viewer's trailer while the only slot is busy" "$(code "/Trailers/normal00002/main.m3u8?ApiKey=$ADM" "" 20)" 200; atmost "seconds the viewer waited" "$(( $(date +%s) - S ))" 6
+post jobs/cancel-all; sleep 3
+
+echo "== B2 slow is not stalled (real ffmpeg: video at 0.7x, audio fast, default 30 s stall)"
+cfg MaxConcurrentBuilds=4 StallTimeoutSeconds=30
+check "slow trailer starts" "$(code "/Trailers/slowok00001/main.m3u8?ApiKey=$USR" "" 40)" 200
+sleep 95
+check "slow build finished instead of being stopped" "$(admin bundles | jq 'len([b for b in d["Items"] if b["VideoId"]=="slowok00001" and b["Complete"]])')" 1
+cfg StallTimeoutSeconds=10
 
 echo "== B2 a source that goes quiet"
 cfg MaxConcurrentBuilds=1

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Jellyfin.Plugin.YouTubeTrailers.Services;
+using NSubstitute;
 using Xunit;
 
 namespace Jellyfin.Plugin.YouTubeTrailers.Tests;
@@ -175,6 +176,46 @@ public class PipelineTests
         rig.Config.YtDlpArguments = "--extractor-args youtube:player_client=tv"; // the admin's own choice is not overridden
         Assert.False(await rig.Resolver.StartIfNeededAsync("extr0000002", None));
         Assert.Equal(3, rig.ResolveCalls);
+    }
+
+    [Fact] // "Video unavailable" can be a retired client, not a dead video: it gets the retry too
+    public async Task An_unavailable_answer_is_retried_once_with_another_client()
+    {
+        using var rig = new Rig();
+        if (!rig.UseFakeTools()) { return; }
+
+        Assert.True(await rig.Resolver.StartIfNeededAsync("retd0000001", None));
+        Assert.Equal(1, rig.State.Counters.RecoveredByRetry);
+
+        Assert.False(await rig.Resolver.StartIfNeededAsync("gone0000001", None)); // really gone: two lookups, then blocked
+        Assert.Equal(4, rig.ResolveCalls);
+        Assert.False(await rig.Resolver.StartIfNeededAsync("gone0000001", None));
+        Assert.Equal(4, rig.ResolveCalls);
+    }
+
+    [Fact] // new media is still cached when the cache is at its limit: the newest replaces the least recently used
+    public async Task New_media_is_cached_at_the_size_limit()
+    {
+        using var rig = new Rig();
+        if (!rig.UseFakeTools()) { return; }
+        rig.Config.MaxCacheGigabytes = 1;
+        var old = rig.WriteBundle("aaaaaaaaaaa", writtenUtc: DateTime.UtcNow.AddDays(-3));
+        using (var big = File.OpenWrite(Path.Combine(old, "seg0.m4s"))) { big.SetLength(1L << 30); }
+        File.SetLastWriteTimeUtc(Path.Combine(old, "seg0.m4s"), DateTime.UtcNow.AddDays(-3));
+        Assert.True(rig.Resolver.CacheNearCap());
+        var film = new MediaBrowser.Controller.Entities.Movies.Movie
+        {
+            Id = Guid.NewGuid(), Name = "A film",
+            RemoteTrailers = [new MediaBrowser.Model.Entities.MediaUrl { Url = "https://www.youtube.com/watch?v=okay0000007" }],
+        };
+        rig.Library.GetItemById(film.Id).Returns(film);
+
+        await rig.Queue.StartAsync(None);
+        Assert.True(rig.Queue.EnqueueItem(film.Id, "library-add", TimeSpan.Zero));
+
+        Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("okay0000007")));
+        Assert.True(await Rig.Eventually(() => !Directory.Exists(old)));
+        await rig.Queue.StopAsync(None);
     }
 
     [Fact] // B6

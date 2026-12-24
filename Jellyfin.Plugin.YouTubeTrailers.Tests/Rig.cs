@@ -153,6 +153,7 @@ public sealed class Rig : IDisposable
           vp9o*) ok 60 not_live vp09.00.40.08 opus;;
           bot0*) echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication." >&2; exit 1;;
           gone*) echo "ERROR: [youtube] $id: Video unavailable. This video has been removed by the uploader" >&2; exit 1;;
+          retd*) [ "$alt" = yes ] && { ok 60 not_live avc1.640028 mp4a.40.2; exit 0; }; echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1;;
           extr*) [ "$alt" = yes ] && { ok 60 not_live avc1.640028 mp4a.40.2; exit 0; }; echo "ERROR: [youtube] $id: Unable to extract initial player response" >&2; exit 1;;
           *) ok 60 not_live avc1.640028 mp4a.40.2;;
         esac

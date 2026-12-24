@@ -93,7 +93,7 @@ public sealed class TrailerState
             }
             if (failureClass == FailureClass.BotCheck && _data.PauseUntilUtc <= now)
             {
-                // A day without a challenge starts the ladder again.
+                // A day without a challenge starts the ladder again (so does a success, above).
                 var level = now - _data.PauseUntilUtc > TimeSpan.FromHours(24) ? 0 : _data.PauseLevel;
                 _data.PauseLevel = Math.Min(level + 1, PauseLadder.Length);
                 _data.PauseUntilUtc = now + PauseLadder[_data.PauseLevel - 1];
@@ -113,8 +113,12 @@ public sealed class TrailerState
         {
             _data.Marks.Remove(videoId);
             _data.Completed++;
-            _data.PauseLevel = 0;
-            _data.PauseUntilUtc = DateTime.MinValue;
+            // A build that was already running when the challenge came says nothing about
+            // it; only a success after the pause has run out starts the ladder again.
+            if (_data.PauseUntilUtc <= UtcNow())
+            {
+                _data.PauseLevel = 0;
+            }
             PushRecent(true);
             Dirty();
         }

@@ -19,6 +19,10 @@ public class FailureClassifierTests
     [InlineData("ERROR: [youtube] x: This video is no longer available because the YouTube account associated with this video has been terminated.", FailureClass.Gone)]
     [InlineData("ERROR: [youtube] x: This live event will begin in 3 hours.", FailureClass.Live)]
     [InlineData("ERROR: [youtube] x: Unable to extract initial player response", FailureClass.Extractor)]
+    // What a retired client is told: reads like a dead video, is a stale yt-dlp.
+    [InlineData("ERROR: [youtube] x: Video unavailable. The following content is not available on this app. Watch on the latest version of YouTube.", FailureClass.Extractor)]
+    // "try again later" alone is not the rate-limit message.
+    [InlineData("ERROR: [youtube] x: Something went wrong, please try again later", FailureClass.Other)]
     [InlineData("ERROR: [youtube] x: Requested format is not available. Use --list-formats", FailureClass.Extractor)]
     [InlineData("[https @ 0x55] HTTP error 403 Forbidden", FailureClass.Extractor)]
     [InlineData("ERROR: [youtube] x: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>", FailureClass.Network)]
@@ -140,6 +144,10 @@ public class TrailerStateTests
         rig.State.RecordSuccess("okay0000001");
         rig.State.RecordFailure("bot00000001", FailureClass.BotCheck, "bot", TenMinutes);
         Assert.Equal(15, (rig.State.Pause.UntilUtc - now).TotalMinutes);
+
+        // A build that was already running when the challenge came finishes: the pause stays.
+        rig.State.RecordSuccess("okay0000002");
+        Assert.True(rig.State.Pause.Paused);
     }
 
     [Fact]

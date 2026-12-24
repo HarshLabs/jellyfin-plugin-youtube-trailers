@@ -11,6 +11,7 @@ ok() { echo "$1"; echo "\"$2\""; echo "\"${5:-not_live}\""; echo "\"${6:-avc1.64
 case "$id" in
   normal*)  ok 60 "Normal adaptive trailer" f/video.mp4 f/audio.m4a;;
   gopvar*)  ok 60 "Irregular GOP trailer" slow/600/gop.mp4 f/audio.m4a;;
+  slowok*)  ok 60 "Slow but alive" slow/1500/video.mp4 f/audio.m4a;;
   stall*)   ok 60 "Stalls after first segments" stall/700000/video.mp4 f/audio.m4a;;
   long*)    ok 36000 "Ten hour video" slow/2600/video.mp4 f/audio.m4a;;
   live*)    ok 0 "Live stream" slow/2600/video.mp4 f/audio.m4a is_live;;

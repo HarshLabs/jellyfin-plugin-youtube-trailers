@@ -107,6 +107,10 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Max trailers built concurrently (server-side ffmpeg/yt-dlp jobs). Raise on
     /// a powerful server, lower on a weak one. Clamped 1–16. Applied live — the
     /// build-slot pool resizes when this is saved, no restart needed.
+    ///
+    /// This is the limit for background work (library sweep, new media, prewarms).
+    /// Trailers someone is opening run beside it in their own lane of the same size
+    /// (at least 2), so they never wait behind background work.
     /// </summary>
     public int MaxConcurrentBuilds { get; set; } = 4;
 

@@ -833,10 +833,12 @@ public sealed class TrailerResolver
             job.Phase = JobPhases.Resolving;
             var resolved = await _tools.ResolveVideoAsync(videoId, job.Cts.Token).ConfigureAwait(false);
             var failure = resolved.Ok ? FailureClass.Other : FailureClassifier.Classify(resolved.Stderr, resolved.TimedOut);
-            if (!resolved.Ok && failure == FailureClass.Extractor && ToolRunner.CanTryAlternateClient)
+            if (!resolved.Ok && failure is FailureClass.Extractor or FailureClass.Gone && ToolRunner.CanTryAlternateClient)
             {
-                // What a YouTube-side change looks like. One more try as a different YouTube
-                // client, which often still works until yt-dlp catches up.
+                // What a YouTube-side change looks like, and "Video unavailable" can be one too
+                // (a retired client is told the video does not exist). One more try as a
+                // different YouTube client, which often still works until yt-dlp catches up.
+                // A really dead link costs one extra lookup, and its block then grows.
                 var retry = await _tools.ResolveVideoAsync(videoId, job.Cts.Token, alternateClient: true).ConfigureAwait(false);
                 if (retry.Ok)
                 {
@@ -846,6 +848,12 @@ public sealed class TrailerResolver
                     // Still a sign that the default path is broken.
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                     resolved = retry;
+                }
+                else if (FailureClassifier.Classify(retry.Stderr, retry.TimedOut) == FailureClass.BotCheck)
+                {
+                    // The retry is what ran into the challenge: that is the answer that matters.
+                    resolved = retry;
+                    failure = FailureClass.BotCheck;
                 }
             }
             if (!resolved.Ok)
@@ -857,10 +865,10 @@ public sealed class TrailerResolver
                         : $"yt-dlp returned {resolved.Urls.Length} URLs; expected 1 or 2.";
                 FailJob(job, JobPhases.Resolving, reason, resolved.Exit,
                     ToolRunner.TailLines(resolved.Stderr), resolved.Command, failure);
-                // A stale yt-dlp fails in many shapes, so unrecognised failures count too; a
-                // removed video, a region block, a bot check or a dead network do not. A false
-                // alarm costs one version check an hour.
-                if (failure is FailureClass.Extractor or FailureClass.Other)
+                // A stale yt-dlp fails in many shapes, so unrecognised failures and "video
+                // unavailable" count too, as they always did; a region block, a bot check or
+                // a dead network do not. A false alarm costs one version check an hour.
+                if (failure is FailureClass.Extractor or FailureClass.Other or FailureClass.Gone)
                 {
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                 }
@@ -1017,9 +1025,10 @@ public sealed class TrailerResolver
     private (DateTime At, bool Near) _nearCap;
 
     /// <summary>
-    /// Whether the cache is within a tenth of its size limit. Automatic caching (the library
-    /// sweep and new-media caching) stops there, so it never evicts trailers only to fetch
-    /// them again the next night. Remembered for half a minute; it walks the cache.
+    /// Whether the cache is within a tenth of its size limit. The library sweep stops there,
+    /// so it never evicts trailers only to fetch them again the next night. New media is
+    /// still cached at the limit: the newest trailer simply replaces the least recently
+    /// used one. Remembered for half a minute; it walks the cache.
     /// </summary>
     public bool CacheNearCap()
     {
@@ -1768,6 +1777,15 @@ public sealed class TrailerResolver
                     }
                 }
                 break;
+            case "frame":
+                // Video frames written. out_time can run ahead with the faster of the two
+                // inputs, so either one moving forward counts as data flowing.
+                if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var frames)
+                    && frames > Interlocked.Exchange(ref job.Frames, frames))
+                {
+                    try { job.StallTimer?.Change(job.StallMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+                }
+                break;
             case "total_size":
                 if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size) && size >= 0)
                 {
@@ -2169,6 +2187,7 @@ public sealed class TrailerResolver
         // Written by the progress reader thread, read by the dashboard poll —
         // Interlocked because long isn't atomic on 32-bit runtimes.
         public long OutTimeUs;
+        public long Frames;
         public long TotalBytes;
         public double Speed;
 
