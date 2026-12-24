@@ -123,6 +123,19 @@ public class PluginConfiguration : BasePluginConfiguration
     public double BuildSpeedLimit { get; set; } = 0;
 
     /// <summary>
+    /// Longest video the plugin will build, in minutes. Trailers are a few minutes; this
+    /// stops a wrong link (a full film, a concert, a ten-hour loop) from filling the cache.
+    /// 0 = no limit. Live streams are never built.
+    /// </summary>
+    public int MaxDurationMinutes { get; set; } = 30;
+
+    /// <summary>
+    /// Stop a build when no new data has arrived for this many seconds. A slow build is
+    /// never stopped for being slow, only one whose source has gone quiet.
+    /// </summary>
+    public int StallTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
     /// Evict cached trailer bundles older than this many days (by last access).
     /// 0 = no age limit. Applied by the daily prune task.
     /// </summary>
@@ -268,6 +281,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // build runs — otherwise it wouldn't be diagnosing anything.
         serviceCollection.AddSingleton<ToolRunner>();
         serviceCollection.AddSingleton<TrailerDiagnostics>();
+        serviceCollection.AddSingleton<TrailerState>();
         serviceCollection.AddSingleton<TrailerResolver>();
         // Maps library items ↔ their YouTube trailer links (from the metadata
         // providers' RemoteTrailers), which is what makes coverage stats and
@@ -280,6 +294,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IScheduledTask, Tasks.PrewarmLibraryTrailersTask>();
         serviceCollection.AddSingleton<IScheduledTask, Tasks.UpdateYtDlpTask>();
 
+        // Stops builds when the server stops or restarts, and cleans up after a crash.
+        serviceCollection.AddHostedService<LifecycleService>();
         serviceCollection.AddHostedService<YtDlpBootstrapService>();
         // Optional (config-gated): cache a trailer whenever the scanner adds or
         // refreshes an item, so new media is warm before anyone opens it.

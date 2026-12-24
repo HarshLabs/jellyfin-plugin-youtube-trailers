@@ -31,7 +31,11 @@ public sealed class TrailerResolver
 {
     // YouTube IDs are exactly 11 chars of [A-Za-z0-9_-]. Validating up front
     // is both correctness and the injection guard for the shell-out below.
-    private static readonly Regex VideoIdPattern = new("^[A-Za-z0-9_-]{11}$", RegexOptions.Compiled);
+    // \z, not $: $ also matches before a trailing newline.
+    private static readonly Regex VideoIdPattern = new(@"^[A-Za-z0-9_-]{11}\z", RegexOptions.Compiled);
+    // Everything a build writes into its folder (ffmpeg's temp_file flag adds ".tmp" while writing).
+    private static readonly Regex OwnFilePattern = new(
+        @"^(main\.m3u8|init\.mp4|seg\d+\.m4s|bundle\.json|accessed|build\.pid)(\.tmp)?\z", RegexOptions.Compiled);
     private const string InitName = "init.mp4";
     private const string PlaylistName = "main.m3u8";
     private const string SidecarName = "bundle.json";
@@ -48,20 +52,21 @@ public sealed class TrailerResolver
     private readonly ToolRunner _tools;
     private readonly TrailerDiagnostics _diagnostics;
 
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
+    private readonly TrailerState _state;
+    private readonly object _jobsSync = new();
     private readonly ConcurrentDictionary<string, TrailerJob> _jobs = new();
+    // Bundles whose files were checked against their playlist in this process (see IsIntact).
+    private readonly ConcurrentDictionary<string, bool> _verified = new();
+    // When a segment of a bundle was last sent to a player.
+    private readonly ConcurrentDictionary<string, DateTime> _lastServed = new();
+    private readonly ConcurrentDictionary<string, (double Tokens, DateTime At)> _requesters = new();
+    private volatile bool _stopping;
     private readonly ConcurrentDictionary<string, DateTime> _lastTouch = new();
-    // Short-lived record of admin cancellations. A client already blocked in
-    // WaitForPlayableAsync has no other way to learn the build went away — the
-    // job is evicted from _jobs and a cancel deliberately writes no negative-
-    // cache entry — so without this it would sit out the full resolve timeout.
-    private readonly ConcurrentDictionary<string, DateTime> _recentCancels = new();
-    private static readonly TimeSpan CancelSignalTtl = TimeSpan.FromSeconds(30);
-    // Negative cache: a video that just failed to build (unavailable, geo-blocked,
-    // or an unreachable CDN edge) fast-fails for a short window instead of
-    // re-running the full timeout on every request. This is what makes the
-    // client's "try the next trailer" fallback quick on repeat/prewarmed plays.
-    private readonly ConcurrentDictionary<string, FailureMark> _recentFailures = new();
+    // Short-lived record of builds that just ended without a bundle (failed or canceled).
+    // A client already blocked in WaitForPlayableAsync has no other way to learn the build
+    // went away: the job is evicted from _jobs, and not every ending leaves a block behind.
+    private readonly ConcurrentDictionary<string, DateTime> _recentEnds = new();
+    private static readonly TimeSpan EndSignalTtl = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Videos whose primary googlevideo edge delivered no data (watchdog kill),
@@ -77,24 +82,19 @@ public sealed class TrailerResolver
     // happened, not only what is happening right now.
     private readonly object _historySync = new();
     private readonly LinkedList<JobHistoryEntry> _history = new();
-    // Caps concurrent ffmpeg remuxes so prewarming a shelf can't spawn a swarm.
-    // Built at the hard ceiling (MaxPossibleBuilds) and then trimmed down to the
-    // configured value, so the pool can be resized live in either direction when
-    // the admin saves — see ApplyConcurrency. Releasing beyond the constructed
-    // maxCount would throw, which is why the ceiling (not the current setting)
-    // is what the semaphore is constructed with.
     private const int MaxPossibleBuilds = 16;
-    private readonly SemaphoreSlim _startSlots = new(MaxPossibleBuilds, MaxPossibleBuilds);
-    private readonly object _concurrencySync = new();
-    private int _grantedSlots = MaxPossibleBuilds;
+    private readonly BuildSlots _slots = new(4);
+    private int _capacity;
 
     public TrailerResolver(
         ILogger<TrailerResolver> logger,
         IApplicationPaths appPaths,
         YtDlpManager ytDlp,
         ToolRunner tools,
-        TrailerDiagnostics diagnostics)
+        TrailerDiagnostics diagnostics,
+        TrailerState state)
     {
+        _state = state;
         _logger = logger;
         _appPaths = appPaths;
         _ytDlp = ytDlp;
@@ -105,7 +105,9 @@ public sealed class TrailerResolver
         // cache so those trailers are retried immediately, not after its TTL.
         _ytDlp.Updated += () =>
         {
-            var cleared = ClearNegativeCache();
+            // Every block, but not a pause: a new yt-dlp does not end a bot check.
+            var cleared = _state.ClearBlocks(Enum.GetValues<FailureClass>());
+            _fallbackAttempts.Clear();
             if (cleared > 0)
             {
                 _logger.LogInformation("[YouTubeTrailers] yt-dlp updated — cleared {Count} failed trailer(s) for retry", cleared);
@@ -115,7 +117,12 @@ public sealed class TrailerResolver
         {
             // Resize the build pool the moment settings are saved, so changing
             // it doesn't require a server restart.
-            Plugin.Instance.ConfigurationChanged += (_, _) => ApplyConcurrency();
+            Plugin.Instance.ConfigurationChanged += (_, _) =>
+            {
+                ApplyConcurrency();
+                // A proxy, cookies or a new length limit can change these answers.
+                _state.ClearBlocks(FailureClass.Gone, FailureClass.Restricted, FailureClass.TooLong, FailureClass.Live, FailureClass.Codec);
+            };
         }
     }
 
@@ -127,42 +134,13 @@ public sealed class TrailerResolver
     public int MaxConcurrentBuilds =>
         Math.Clamp(Config?.MaxConcurrentBuilds ?? 4, 1, MaxPossibleBuilds);
 
-    /// <summary>
-    /// Resizes the build-slot pool to match the configured concurrency.
-    ///
-    /// Growing is a plain <c>Release</c>. Shrinking can't revoke permits that
-    /// are already held, so it *absorbs* the difference: a background waiter
-    /// takes the surplus permits and never gives them back. In-flight builds are
-    /// therefore never interrupted — the new, lower ceiling simply takes effect
-    /// as running builds finish.
-    /// </summary>
+    /// <summary>Applies the configured concurrency to the build slots; takes effect as running builds finish.</summary>
     private void ApplyConcurrency()
     {
         var target = MaxConcurrentBuilds;
-        lock (_concurrencySync)
+        if (Interlocked.Exchange(ref _capacity, target) != target)
         {
-            var delta = target - _grantedSlots;
-            if (delta == 0)
-            {
-                return;
-            }
-            _grantedSlots = target;
-            if (delta > 0)
-            {
-                _startSlots.Release(delta);
-            }
-            else
-            {
-                var toAbsorb = -delta;
-                _ = Task.Run(async () =>
-                {
-                    for (var i = 0; i < toAbsorb; i++)
-                    {
-                        try { await _startSlots.WaitAsync().ConfigureAwait(false); }
-                        catch (ObjectDisposedException) { return; }
-                    }
-                });
-            }
+            _slots.SetCapacity(target);
             _logger.LogInformation("[YouTubeTrailers] Build concurrency set to {Target}", target);
         }
     }
@@ -191,23 +169,63 @@ public sealed class TrailerResolver
 
     // ---- Cache management (config page + daily prune task) ----------------
 
+    /// <summary>
+    /// Whether a folder is one of this plugin's bundles: named by a video ID and holding
+    /// nothing but the files a build writes. The cache directory is an admin-chosen path
+    /// that may hold other things, so nothing else is ever counted, listed or deleted.
+    /// Every release since 1.0.0.0 used this layout; the sidecar is optional (added in 1.2.0).
+    /// </summary>
+    internal static bool IsOwnBundle(string dir)
+    {
+        if (!IsValidVideoId(Path.GetFileName(dir)))
+        {
+            return false;
+        }
+        try
+        {
+            if (Directory.EnumerateDirectories(dir).Any())
+            {
+                return false;
+            }
+            var any = false;
+            foreach (var file in Directory.EnumerateFiles(dir))
+            {
+                if (!OwnFilePattern.IsMatch(Path.GetFileName(file)))
+                {
+                    return false;
+                }
+                any = true;
+            }
+            return any;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private IEnumerable<string> OwnBundleDirs()
+    {
+        var root = CacheRoot;
+        return Directory.Exists(root) ? Directory.EnumerateDirectories(root).Where(IsOwnBundle) : [];
+    }
+
     /// <summary>Total cache size in bytes and the number of cached bundles.</summary>
     public (long Bytes, int Count) CacheStats()
     {
-        var root = CacheRoot;
-        if (!Directory.Exists(root))
-        {
-            return (0, 0);
-        }
         long bytes = 0;
         var count = 0;
-        foreach (var dir in Directory.EnumerateDirectories(root))
+        foreach (var dir in OwnBundleDirs())
         {
             count++;
-            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            try
             {
-                try { bytes += new FileInfo(file).Length; } catch { /* racing prune */ }
+                foreach (var file in Directory.EnumerateFiles(dir))
+                {
+                    try { bytes += new FileInfo(file).Length; } catch { /* racing prune */ }
+                }
             }
+            catch { /* racing prune */ }
         }
         return (bytes, count);
     }
@@ -219,19 +237,10 @@ public sealed class TrailerResolver
     /// </summary>
     public IReadOnlyList<BundleInfo> ListBundles()
     {
-        var root = CacheRoot;
         var rows = new List<BundleInfo>();
-        if (!Directory.Exists(root))
-        {
-            return rows;
-        }
-        foreach (var dir in Directory.EnumerateDirectories(root))
+        foreach (var dir in OwnBundleDirs())
         {
             var id = Path.GetFileName(dir);
-            if (!IsValidVideoId(id))
-            {
-                continue;
-            }
             long bytes = 0;
             var segments = 0;
             var built = DateTime.MinValue;
@@ -276,26 +285,21 @@ public sealed class TrailerResolver
             return false;
         }
         var dir = BundleDir(videoId);
-        return Directory.Exists(dir) && TryDeleteDir(dir);
+        return IsOwnBundle(dir) && TryDeleteDir(dir);
     }
 
     /// <summary>Deletes every cached bundle except those with an active build.</summary>
     public int ClearCache()
     {
-        var root = CacheRoot;
-        if (!Directory.Exists(root))
-        {
-            return 0;
-        }
         var removed = 0;
-        foreach (var dir in Directory.EnumerateDirectories(root))
+        foreach (var dir in OwnBundleDirs().ToList())
         {
             var id = Path.GetFileName(dir);
             if (IsBuilding(id))
             {
                 continue;
             }
-            try { Directory.Delete(dir, recursive: true); removed++; } catch { /* in use */ }
+            if (TryDeleteDir(dir)) { removed++; }
         }
         return removed;
     }
@@ -307,39 +311,7 @@ public sealed class TrailerResolver
     /// </summary>
     public int PruneCache(int maxAgeDays, long maxBytes)
     {
-        var root = CacheRoot;
-        if (!Directory.Exists(root))
-        {
-            return 0;
-        }
-
-        var bundles = new List<(string Dir, string Id, DateTime LastWrite, long Size)>();
-        foreach (var dir in Directory.EnumerateDirectories(root))
-        {
-            var id = Path.GetFileName(dir);
-            if (IsBuilding(id))
-            {
-                continue;
-            }
-            long size = 0;
-            var built = DateTime.MinValue;
-            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-            {
-                try
-                {
-                    var fi = new FileInfo(file);
-                    size += fi.Length;
-                    if (fi.Name.Equals(AccessMarkerName, StringComparison.Ordinal)) continue;
-                    if (fi.LastWriteTimeUtc > built) built = fi.LastWriteTimeUtc;
-                }
-                catch { /* racing */ }
-            }
-            // Evict on last USE, not last build. Without the access marker a
-            // trailer played every single day would still be evicted on its
-            // 30th day exactly like one nobody ever watched — which is the
-            // opposite of the "least recently used" behaviour advertised.
-            bundles.Add((dir, id, LastUsedUtc(dir, built), size));
-        }
+        var bundles = Evictable().Select(b => (b.Dir, b.Id, LastWrite: b.LastUsed, b.Size)).ToList();
 
         var removed = 0;
         var nowUtc = DateTime.UtcNow;
@@ -459,12 +431,15 @@ public sealed class TrailerResolver
 
     private bool TryDeleteDir(string dir)
     {
+        _verified.TryRemove(Path.GetFileName(dir), out _);
         try { Directory.Delete(dir, recursive: true); return true; }
         catch (Exception ex) { _logger.LogDebug(ex, "[YouTubeTrailers] delete failed for {Dir}", dir); return false; }
     }
 
-    /// <summary>A bundle is fully cached once its playlist carries EXT-X-ENDLIST.</summary>
-    public bool IsComplete(string videoId)
+    /// <summary>A bundle is fully cached once its playlist carries EXT-X-ENDLIST and every file it names is there.</summary>
+    public bool IsComplete(string videoId) => HasEndList(videoId) && IsIntact(videoId);
+
+    private bool HasEndList(string videoId)
     {
         var path = PlaylistPath(videoId);
         if (!File.Exists(path))
@@ -475,14 +450,71 @@ public sealed class TrailerResolver
         {
             // Playlists are tiny (a few KB); a full read + substring scan for the
             // ENDLIST marker is cheaper than seeking the tail.
-            var text = File.ReadAllText(path);
-            return text.Contains("#EXT-X-ENDLIST", StringComparison.Ordinal);
+            return File.ReadAllText(path).Contains("#EXT-X-ENDLIST", StringComparison.Ordinal);
         }
         catch
         {
             return false;
         }
     }
+
+    /// <summary>
+    /// Whether every file the playlist names exists and is not empty. A finished playlist
+    /// alone proves nothing: an interrupted delete, a restore or a full disk can leave it
+    /// behind with segments missing, and such a bundle would be served (and fail) for ever.
+    /// Checked against the playlist, not a stored count, so bundles from every earlier
+    /// version pass. Remembered per process once it passes; a segment that then turns out
+    /// to be missing drops the memory (<see cref="ReportMissing"/>).
+    /// </summary>
+    private bool IsIntact(string videoId)
+    {
+        if (_verified.ContainsKey(videoId))
+        {
+            return true;
+        }
+        try
+        {
+            var dir = BundleDir(videoId);
+            foreach (var raw in File.ReadLines(PlaylistPath(videoId)))
+            {
+                var line = raw.Trim();
+                string name;
+                if (line.StartsWith("#EXT-X-MAP:", StringComparison.Ordinal))
+                {
+                    var match = Regex.Match(line, "URI=\"([^\"?]+)");
+                    if (!match.Success) { continue; }
+                    name = match.Groups[1].Value;
+                }
+                else if (line.Length == 0 || line[0] == '#')
+                {
+                    continue;
+                }
+                else
+                {
+                    name = line;
+                }
+                if (!OwnFilePattern.IsMatch(name) || new FileInfo(Path.Combine(dir, name)) is not { Exists: true, Length: > 0 })
+                {
+                    return false;
+                }
+            }
+            _verified[videoId] = true;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A file of a finished bundle was asked for and is not there: check the bundle again on its next request.</summary>
+    public void ReportMissing(string videoId) => _verified.TryRemove(videoId, out _);
+
+    /// <summary>Notes that a player was just sent part of this bundle.</summary>
+    public void TouchServed(string videoId) => _lastServed[videoId] = DateTime.UtcNow;
+
+    private bool ServedWithin(string videoId, TimeSpan window) =>
+        _lastServed.TryGetValue(videoId, out var at) && DateTime.UtcNow - at < window;
 
     /// <summary>True once init + first segment + playlist exist — enough for AVPlayer to start.</summary>
     public bool IsPlayable(string videoId)
@@ -512,35 +544,30 @@ public sealed class TrailerResolver
     }
 
     /// <summary>Video IDs currently fast-failing, with the moment they become retryable again.</summary>
-    public IReadOnlyList<NegativeCacheEntry> NegativeCache()
-    {
-        var ttl = FailureTtl;
-        return _recentFailures
-            .Select(kv => new NegativeCacheEntry(kv.Key, kv.Value.WhenUtc, kv.Value.WhenUtc + ttl, kv.Value.Reason))
+    public IReadOnlyList<NegativeCacheEntry> NegativeCache() =>
+        _state.ActiveBlocks()
+            .Select(kv => new NegativeCacheEntry(kv.Key, kv.Value.WhenUtc, kv.Value.UntilUtc, kv.Value.Reason))
             .OrderByDescending(e => e.FailedUtc)
             .ToList();
-    }
 
     /// <summary>
-    /// Drops all negative-cache entries so blocked videos are retried
-    /// immediately. Also clears the fallback-edge markers: an admin retry
-    /// means "start over from scratch", which must include a fresh primary
-    /// attempt with the full fallback budget — not a build force-rewritten to
-    /// the fallback cluster with its one retry already spent.
+    /// Drops every block and ends a pause, so blocked videos are retried immediately. Also
+    /// clears the fallback-edge markers: an admin retry means "start over from scratch".
     /// </summary>
     public int ClearNegativeCache()
     {
-        var n = _recentFailures.Count;
-        _recentFailures.Clear();
         _fallbackAttempts.Clear();
-        return n;
+        return _state.ClearBlocks();
     }
 
     public bool ClearNegativeCache(string videoId)
     {
         _fallbackAttempts.TryRemove(videoId, out _);
-        return _recentFailures.TryRemove(videoId, out _);
+        return _state.ClearBlock(videoId);
     }
+
+    /// <summary>When new lookups resume, if YouTube is challenging this server right now.</summary>
+    public DateTime? PausedUntilUtc => _state.Pause is { Paused: true } pause ? pause.UntilUtc : null;
 
     /// <summary>
     /// Cancels an in-flight build: kills ffmpeg (or aborts the resolve), drops
@@ -650,76 +677,158 @@ public sealed class TrailerResolver
     // ---- Build pipeline ---------------------------------------------------
 
     /// <summary>
-    /// Ensures a remux job for the video ID is running or already complete.
-    /// Returns false only when the pipeline can't even be started (bad config,
-    /// resolve failure). Does NOT wait for playable output — call
+    /// Ensures a build for the video ID is running or already complete, and returns once
+    /// ffmpeg has started (true) or the build could not start (false: blocked, paused,
+    /// resolve failure, refused). Does NOT wait for playable output — call
     /// <see cref="WaitForPlayableAsync"/> for that.
+    ///
+    /// The build belongs to no request: every caller for one video shares one job, and a
+    /// caller that goes away does not stop it. <paramref name="priority"/> (default: true for
+    /// source "playback") puts the job in the viewers' lane, also when it is already queued.
+    /// <paramref name="requester"/> is the user asking; one who starts builds faster than a
+    /// person could keeps being served, only without priority.
     /// </summary>
     public async Task<bool> StartIfNeededAsync(
         string videoId,
         CancellationToken cancellationToken,
         string source = "playback",
         string? label = null,
-        bool bypassNegativeCache = false)
+        bool bypassNegativeCache = false,
+        bool? priority = null,
+        string? requester = null)
     {
         if (!IsValidVideoId(videoId))
         {
             _logger.LogWarning("[YouTubeTrailers] Rejected invalid video ID: {VideoId}", videoId);
             return false;
         }
-        if (IsComplete(videoId))
+        // A finished bundle is served as is. One with files missing is rebuilt below, but
+        // not out from under a player that is in the middle of it.
+        if (HasEndList(videoId) && (IsIntact(videoId) || ServedWithin(videoId, TimeSpan.FromSeconds(30))))
         {
             return true;
         }
 
         var cfg = Config;
-        if (cfg is null || !cfg.Enabled)
+        if (cfg is null || !cfg.Enabled || _stopping)
         {
             return false;
         }
 
-        // Negative-cache fast path: if this video failed recently, don't spend
-        // another full timeout — fail immediately so the client moves on to the
-        // next candidate. Stale entries fall through to a fresh attempt.
-        // The fallback-edge rebuild bypasses this: its triggering failure was
-        // JUST recorded (deliberately, so waiters fast-fail and the dashboard
-        // shows the kill), and the rebuild itself is the sanctioned retry.
-        if (!bypassNegativeCache && _recentFailures.TryGetValue(videoId, out var mark))
+        var playback = priority ?? source == "playback";
+        TrailerJob job;
+        var created = false;
+        lock (_jobsSync)
         {
-            if (DateTime.UtcNow - mark.WhenUtc < FailureTtl)
-            {
-                return false;
-            }
-            _recentFailures.TryRemove(videoId, out _);
-        }
-
-        var gate = _gates.GetOrAdd(videoId, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        TrailerJob? job = null;
-        try
-        {
-            if (IsComplete(videoId))
-            {
-                return true;
-            }
             if (_jobs.TryGetValue(videoId, out var existing) && !existing.IsFinished)
             {
-                // Already building. Adopt a better label if this caller has one
-                // (a library-add knows the movie title; a raw playback request
-                // does not), so the dashboard row becomes readable.
-                existing.Label ??= label;
-                return true;
+                job = existing;
+            }
+            else
+            {
+                // Blocks and pauses stop NEW work only, and answer at once so the client moves
+                // on to its next candidate. The fallback-edge rebuild bypasses the block its
+                // own triggering failure just wrote.
+                if (!bypassNegativeCache && (_state.TryGetBlock(videoId, out _) || _state.Pause.Paused))
+                {
+                    return false;
+                }
+                if (requester is not null && !TakeBuildToken(requester))
+                {
+                    if (!playback && _slots.Waiting >= MaxWaitingForAbusers)
+                    {
+                        _logger.LogWarning("[YouTubeTrailers] {Requester} is requesting trailers faster than the server builds them; ignoring a prewarm", requester);
+                        return false;
+                    }
+                    playback = false;
+                }
+                job = new TrailerJob(videoId, source, label, _slots.Enqueue(playback));
+                _jobs[videoId] = job;
+                _recentEnds.TryRemove(videoId, out _); // a fresh attempt supersedes an earlier ending
+                created = true;
+            }
+        }
+
+        if (created)
+        {
+            _ = Task.Run(() => RunJobAsync(job, cfg));
+        }
+        else
+        {
+            // Adopt a better label if this caller has one (a library-add knows the movie
+            // title; a raw playback request does not), and a viewer's priority.
+            job.Label ??= label;
+            if (playback)
+            {
+                _slots.Promote(job.Ticket);
+            }
+        }
+
+        try
+        {
+            return await job.Started.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private const int MaxWaitingForAbusers = 50;
+    private const double RequesterBurst = 40;
+    private const double RequesterPerSecond = 0.5;
+
+    /// <summary>
+    /// A token bucket per user: 40 new builds at once, 30 a minute after that. Browsing a hero
+    /// carousel as fast as the apps allow stays far below it.
+    /// </summary>
+    private bool TakeBuildToken(string requester)
+    {
+        var now = DateTime.UtcNow;
+        var allowed = false;
+        _requesters.AddOrUpdate(
+            requester,
+            _ => { allowed = true; return (RequesterBurst - 1, now); },
+            (_, bucket) =>
+            {
+                var tokens = Math.Min(RequesterBurst, bucket.Tokens + ((now - bucket.At).TotalSeconds * RequesterPerSecond));
+                allowed = tokens >= 1;
+                return (allowed ? tokens - 1 : tokens, now);
+            });
+        return allowed;
+    }
+
+    /// <summary>One build from queue to a running ffmpeg. Holds a build slot for the resolve as well, so slots bound yt-dlp too.</summary>
+    private async Task RunJobAsync(TrailerJob job, PluginConfiguration cfg)
+    {
+        var videoId = job.VideoId;
+        var handedToMonitor = false;
+        try
+        {
+            await _slots.WaitAsync(job.Ticket, job.Cts.Token).ConfigureAwait(false);
+            if (!MakeRoom(job))
+            {
+                return;
             }
 
-            job = new TrailerJob(videoId, source, label);
-            _jobs[videoId] = job;
-            _recentCancels.TryRemove(videoId, out _); // a fresh attempt supersedes any earlier cancel
-
-            // Resolve URLs (fast — ~2-3s), then spawn ffmpeg without awaiting it.
             job.Phase = JobPhases.Resolving;
-            using var resolveCts = CancellationTokenSource
-                .CreateLinkedTokenSource(cancellationToken, job.Cts.Token);
-            var resolved = await _tools.ResolveVideoAsync(videoId, resolveCts.Token).ConfigureAwait(false);
+            var resolved = await _tools.ResolveVideoAsync(videoId, job.Cts.Token).ConfigureAwait(false);
+            var failure = resolved.Ok ? FailureClass.Other : FailureClassifier.Classify(resolved.Stderr, resolved.TimedOut);
+            if (!resolved.Ok && failure == FailureClass.Extractor && ToolRunner.CanTryAlternateClient)
+            {
+                // What a YouTube-side change looks like. One more try as a different YouTube
+                // client, which often still works until yt-dlp catches up.
+                var retry = await _tools.ResolveVideoAsync(videoId, job.Cts.Token, alternateClient: true).ConfigureAwait(false);
+                if (retry.Ok)
+                {
+                    _logger.LogInformation("[YouTubeTrailers] {VideoId}: resolved with the alternate YouTube client after: {Error}",
+                        videoId, ToolRunner.TailLines(resolved.Stderr, 1));
+                    _state.RecordRetryRecovery();
+                    // Still a sign that the default path is broken.
+                    _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
+                    resolved = retry;
+                }
+            }
             if (!resolved.Ok)
             {
                 var reason = resolved.TimedOut
@@ -728,45 +837,202 @@ public sealed class TrailerResolver
                         ? "yt-dlp resolved no stream URLs (video unavailable/geo-blocked, or no format matched the selector)."
                         : $"yt-dlp returned {resolved.Urls.Length} URLs; expected 1 or 2.";
                 FailJob(job, JobPhases.Resolving, reason, resolved.Exit,
-                    ToolRunner.TailLines(resolved.Stderr), resolved.Command);
-                // A stale yt-dlp fails in many shapes ("Precondition check
-                // failed", "The page needs to be reloaded", no formats, ...),
-                // so any non-timeout resolve failure counts. A false alarm
-                // costs one version check an hour; only a newer release
-                // downloads anything.
-                if (!resolved.TimedOut)
+                    ToolRunner.TailLines(resolved.Stderr), resolved.Command, failure);
+                // A stale yt-dlp fails in many shapes, so unrecognised failures count too; a
+                // removed video, a region block, a bot check or a dead network do not. A false
+                // alarm costs one version check an hour.
+                if (failure is FailureClass.Extractor or FailureClass.Other)
                 {
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                 }
-                return false;
+                return;
             }
 
             job.Title = resolved.Title;
             job.DurationSeconds = resolved.DurationSeconds;
+            if (Refusal(resolved, cfg) is { } refusal)
+            {
+                FailJob(job, JobPhases.Resolving, refusal.Reason, null, string.Empty, resolved.Command, refusal.Class);
+                return;
+            }
 
-            var started = await StartRemuxAsync(job, resolved, cfg, cancellationToken).ConfigureAwait(false);
-            return started;
+            handedToMonitor = await StartRemuxAsync(job, resolved, cfg).ConfigureAwait(false);
+            job.Started.TrySetResult(handedToMonitor);
         }
         catch (OperationCanceledException)
         {
-            if (job is not null)
-            {
-                CancelJob(job, "Request canceled before the build started.");
-            }
-            return false;
+            CancelJob(job, job.Canceled ? "Canceled by an administrator." : "Canceled before the build started.");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[YouTubeTrailers] StartIfNeeded failed for {VideoId}", videoId);
-            if (job is not null)
-            {
-                FailJob(job, job.Phase, ex.Message, null, string.Empty, string.Empty);
-            }
-            return false;
+            _logger.LogError(ex, "[YouTubeTrailers] build failed to start for {VideoId}", videoId);
+            FailJob(job, job.Phase, ex.Message, null, string.Empty, string.Empty, FailureClass.Other);
         }
         finally
         {
-            gate.Release();
+            job.Started.TrySetResult(false);
+            if (!handedToMonitor)
+            {
+                _slots.Release(job.Ticket);
+                try { job.Cts.Dispose(); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    /// <summary>Why a resolved video is not built, if it is not: live, too long, or in codecs Apple players can't take from a stream copy.</summary>
+    internal static (FailureClass Class, string Reason)? Refusal(ToolRunner.ResolvedVideo resolved, PluginConfiguration cfg)
+    {
+        if (resolved.LiveStatus is "is_live" or "is_upcoming" or "post_live")
+        {
+            return (FailureClass.Live, "This is a live stream or a premiere that has not finished processing, not a trailer file.");
+        }
+        var limit = Math.Max(0, cfg.MaxDurationMinutes) * 60;
+        if (limit > 0 && resolved.DurationSeconds > limit)
+        {
+            return (FailureClass.TooLong,
+                $"The video is {resolved.DurationSeconds.Value / 60:0} minutes long; the limit is {cfg.MaxDurationMinutes} (Maximum trailer length).");
+        }
+        string[] unplayable = ["vp9", "vp09", "vp8", "av01", "opus", "vorbis"];
+        foreach (var codec in new[] { resolved.VideoCodec, resolved.AudioCodec })
+        {
+            if (codec is not null && unplayable.Any(u => codec.StartsWith(u, StringComparison.OrdinalIgnoreCase)))
+            {
+                return (FailureClass.Codec,
+                    $"YouTube offered this video only as {codec}, which Apple players can't play from a stream copy. If a custom format selector is set, make it prefer avc1 + mp4a.");
+            }
+        }
+        return null;
+    }
+
+    private const long MinFreeBytes = 500L * 1024 * 1024;
+    private const long HardMinFreeBytes = 100L * 1024 * 1024;
+
+    /// <summary>
+    /// Checks the cache drive before a build. Background work waits for space (it fails with
+    /// a clear reason and is retried later); a trailer someone is opening makes space by
+    /// dropping the least recently used bundles.
+    /// </summary>
+    private bool MakeRoom(TrailerJob job)
+    {
+        var free = FreeBytes();
+        if (free is null || free >= MinFreeBytes)
+        {
+            return true;
+        }
+        if (job.Ticket.Playback)
+        {
+            Evict((2 * MinFreeBytes) - free.Value, job.VideoId);
+            free = FreeBytes();
+            if (free is null || free >= HardMinFreeBytes)
+            {
+                return true;
+            }
+        }
+        FailJob(job, JobPhases.Queued,
+            $"Only {free.Value / (1024 * 1024)} MB free on the cache drive; not starting a build.",
+            null, string.Empty, string.Empty, FailureClass.DiskFull);
+        return false;
+    }
+
+    /// <summary>Free space on the cache drive, or null when it can't be read (then nothing is refused).</summary>
+    public long? FreeBytes()
+    {
+        try
+        {
+            var root = CacheRoot;
+            Directory.CreateDirectory(root);
+            return new DriveInfo(Path.GetFullPath(root)).AvailableFreeSpace;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Bundles that may be dropped now, least recently used first: not building, not sent to a player in the last ten minutes.</summary>
+    private List<(string Dir, string Id, DateTime LastUsed, long Size)> Evictable()
+    {
+        var bundles = new List<(string Dir, string Id, DateTime LastUsed, long Size)>();
+        foreach (var dir in OwnBundleDirs().ToList())
+        {
+            var id = Path.GetFileName(dir);
+            if (IsBuilding(id) || ServedWithin(id, TimeSpan.FromMinutes(10)))
+            {
+                continue;
+            }
+            long size = 0;
+            var built = DateTime.MinValue;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir))
+                {
+                    var fi = new FileInfo(file);
+                    size += fi.Length;
+                    // Evict on last USE, not last build: the access marker is excluded from
+                    // "built" and then preferred when it is newer.
+                    if (fi.Name.Equals(AccessMarkerName, StringComparison.Ordinal)) continue;
+                    if (fi.LastWriteTimeUtc > built) built = fi.LastWriteTimeUtc;
+                }
+            }
+            catch { /* racing */ }
+            bundles.Add((dir, id, LastUsedUtc(dir, built), size));
+        }
+        bundles.Sort((a, b) => a.LastUsed.CompareTo(b.LastUsed));
+        return bundles;
+    }
+
+    private int Evict(long bytesToFree, string? keep = null)
+    {
+        var removed = 0;
+        foreach (var b in Evictable())
+        {
+            if (bytesToFree <= 0) break;
+            if (b.Id == keep) continue;
+            if (TryDeleteDir(b.Dir)) { removed++; bytesToFree -= b.Size; }
+        }
+        return removed;
+    }
+
+    private static long CapBytes => (long)Math.Max(0, Config?.MaxCacheGigabytes ?? 0) * 1024 * 1024 * 1024;
+
+    private (DateTime At, bool Near) _nearCap;
+
+    /// <summary>
+    /// Whether the cache is within a tenth of its size limit. Automatic caching (the library
+    /// sweep and new-media caching) stops there, so it never evicts trailers only to fetch
+    /// them again the next night. Remembered for half a minute; it walks the cache.
+    /// </summary>
+    public bool CacheNearCap()
+    {
+        var cap = CapBytes;
+        if (cap <= 0)
+        {
+            return false;
+        }
+        var memo = _nearCap;
+        if (DateTime.UtcNow - memo.At < TimeSpan.FromSeconds(30))
+        {
+            return memo.Near;
+        }
+        var near = CacheStats().Bytes >= cap * 0.9;
+        _nearCap = (DateTime.UtcNow, near);
+        return near;
+    }
+
+    /// <summary>Keeps the cache under its size limit as it grows, not only at the nightly prune.</summary>
+    private void EnforceCap(string justBuilt)
+    {
+        var cap = CapBytes;
+        if (cap <= 0)
+        {
+            return;
+        }
+        var over = CacheStats().Bytes - cap;
+        if (over > 0)
+        {
+            var removed = Evict(over, justBuilt);
+            _logger.LogInformation("[YouTubeTrailers] Cache over its {Cap} GB limit: dropped {Removed} least recently used trailer(s)",
+                Config?.MaxCacheGigabytes, removed);
         }
     }
 
@@ -792,19 +1058,19 @@ public sealed class TrailerResolver
             // entry is written at the same instant and survives eviction, so treat
             // it as the authoritative "this build failed" signal. (This is what
             // makes the watchdog's kill actually reach the client.)
-            if (_recentFailures.ContainsKey(videoId))
+            if (_state.TryGetBlock(videoId, out _))
             {
                 return false;
             }
-            // An admin cancelling a build must reach the client immediately
-            // rather than leaving it to time out.
-            if (_recentCancels.TryGetValue(videoId, out var canceledAt))
+            // A build that ended without leaving a block (canceled, or failed in a class
+            // that has none) must reach the client immediately too.
+            if (_recentEnds.TryGetValue(videoId, out var endedAt))
             {
-                if (DateTime.UtcNow - canceledAt < CancelSignalTtl)
+                if (DateTime.UtcNow - endedAt < EndSignalTtl)
                 {
                     return false;
                 }
-                _recentCancels.TryRemove(videoId, out _);
+                _recentEnds.TryRemove(videoId, out _);
             }
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
         }
@@ -975,7 +1241,7 @@ public sealed class TrailerResolver
     /// (ENDLIST) is the authoritative "fully cached" signal.
     /// </summary>
     private async Task<bool> StartRemuxAsync(
-        TrailerJob job, ToolRunner.ResolvedVideo resolved, PluginConfiguration cfg, CancellationToken ct)
+        TrailerJob job, ToolRunner.ResolvedVideo resolved, PluginConfiguration cfg)
     {
         var videoId = job.VideoId;
         var urls = resolved.Urls;
@@ -1014,12 +1280,21 @@ public sealed class TrailerResolver
         {
             FailJob(job, JobPhases.Building,
                 $"No usable ffmpeg (configured='{cfg.FfmpegPath}', Jellyfin encoder='{_tools.EncoderPath}').",
-                null, string.Empty, string.Empty);
+                null, string.Empty, string.Empty, FailureClass.Other);
             return false;
         }
 
         var dir = BundleDir(videoId);
-        // Wipe any stale/partial bundle from a previous crashed run, start clean.
+        // Wipe any stale/partial bundle from a previous crashed run, start clean. Never a
+        // folder that merely shares the name: the cache directory may hold other things.
+        if (Directory.Exists(dir) && !IsOwnBundle(dir) && Directory.EnumerateFileSystemEntries(dir).Any())
+        {
+            FailJob(job, JobPhases.Building,
+                $"The cache directory already has a folder named {videoId} that this plugin did not create; leaving it alone.",
+                null, string.Empty, string.Empty, FailureClass.Other);
+            return false;
+        }
+        _verified.TryRemove(videoId, out _);
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
         Directory.CreateDirectory(dir);
         WriteSidecar(dir, new BundleSidecar(videoId, job.Title, job.DurationSeconds, DateTime.UtcNow, job.Label, job.Source));
@@ -1145,22 +1420,6 @@ public sealed class TrailerResolver
             _logger.LogInformation("[YouTubeTrailers] remux command for {VideoId}: {Command}", videoId, command);
         }
 
-        // Bound concurrent ffmpeg jobs. Acquired here, released when ffmpeg exits.
-        // Cancellable so a request abandoned while queued for a slot (and holding
-        // the per-video gate) doesn't pin it for the slot-holder's full build.
-        job.Phase = JobPhases.Queued;
-        using (var slotCts = CancellationTokenSource.CreateLinkedTokenSource(ct, job.Cts.Token))
-        {
-            try
-            {
-                await _startSlots.WaitAsync(slotCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                CancelJob(job, "Canceled while queued for a build slot.");
-                return false;
-            }
-        }
         job.Phase = JobPhases.Building;
         job.BuildStartedUtc = DateTime.UtcNow;
 
@@ -1172,6 +1431,8 @@ public sealed class TrailerResolver
         // data — an unread pipe would eventually block ffmpeg.
         process.OutputDataReceived += (_, e) => ApplyProgressLine(job, e.Data);
         job.Process = process;
+        // Before the start: the first progress line can arrive at once, and it re-arms a timer.
+        ArmWatchdogs(job, process);
 
         try
         {
@@ -1181,12 +1442,12 @@ public sealed class TrailerResolver
         }
         catch (Exception ex)
         {
-            _startSlots.Release();
-            FailJob(job, JobPhases.Building, $"Failed to start ffmpeg: {ex.Message}", null, string.Empty, command);
+            job.DisposeWatchdogs();
+            FailJob(job, JobPhases.Building, $"Failed to start ffmpeg: {ex.Message}", null, string.Empty, command, FailureClass.Other);
             return false;
         }
 
-        StartNoProgressWatchdog(job, process);
+        WritePidFile(dir, process);
 
         // Monitor exit asynchronously — records the outcome and releases the slot.
         job.RunTask = Task.Run(async () =>
@@ -1207,12 +1468,19 @@ public sealed class TrailerResolver
                 else if (process.ExitCode != 0 || !IsComplete(videoId))
                 {
                     var tail = ToolRunner.TailLines(stderr.ToString());
-                    var reason = job.WatchdogKilled
-                        ? $"No first segment within {NoSegmentTimeoutSeconds}s — build killed. The CDN edge accepted the "
-                          + "connection but never delivered data."
-                        : process.ExitCode != 0
+                    var reason = job.Stopped switch
+                    {
+                        StopReason.NoFirstSegment =>
+                            $"No first segment within {NoSegmentTimeoutSeconds}s — build killed. The CDN edge accepted the "
+                            + "connection but never delivered data.",
+                        StopReason.Stalled =>
+                            $"No new data for {StallTimeoutSeconds}s — build stopped. The source went quiet part-way through.",
+                        StopReason.TooSlow =>
+                            $"Still not finished after {elapsedMs / 60000} minutes — build stopped.",
+                        _ => null,
+                    } ?? (process.ExitCode != 0
                             ? $"ffmpeg exited {process.ExitCode} after {elapsedMs} ms."
-                            : "ffmpeg exited 0 but the playlist has no EXT-X-ENDLIST — the remux stopped early.";
+                            : "ffmpeg exited 0 but the bundle is incomplete — the remux stopped early.");
 
                     // Dead-edge self-heal: one rebuild through googlevideo's
                     // advertised fallback cluster (see RewriteToFallbackHostAsync).
@@ -1244,21 +1512,24 @@ public sealed class TrailerResolver
                             "[YouTubeTrailers] {VideoId}: build produced nothing playable — retrying once via the fallback edge",
                             videoId);
                     }
-                    FailJob(job, JobPhases.Building, reason, process.ExitCode, tail, command);
+                    var refused = stderr.ToString().Contains("403 Forbidden", StringComparison.OrdinalIgnoreCase)
+                        || process.ExitCode == AvErrorHttpForbidden;
+                    FailJob(job, JobPhases.Building, reason, process.ExitCode, tail, command,
+                        job.Stopped != StopReason.None ? FailureClass.Network
+                        : refused ? FailureClass.Extractor
+                        : FailureClassifier.Classify(tail) is FailureClass.Network ? FailureClass.Network : FailureClass.Other);
                     // googlevideo refusing the URLs yt-dlp resolved is the
                     // classic stale-yt-dlp symptom. Windows reports ffmpeg's
                     // AVERROR_HTTP_FORBIDDEN as the full exit code; POSIX
                     // truncates it, so stderr is the portable signal.
-                    if (!job.WatchdogKilled
-                        && (process.ExitCode == AvErrorHttpForbidden
-                            || stderr.ToString().Contains("403 Forbidden", StringComparison.OrdinalIgnoreCase)))
+                    if (job.Stopped == StopReason.None && refused)
                     {
                         _ytDlp.ReportStaleSignal("HTTP 403 from YouTube");
                     }
                 }
                 else
                 {
-                    _recentFailures.TryRemove(videoId, out _); // recovered — clear any prior failure
+                    _state.RecordSuccess(videoId); // also clears any earlier block
                     _fallbackAttempts.TryRemove(videoId, out _);
                     job.Phase = JobPhases.Completed;
                     job.EndedUtc = DateTime.UtcNow;
@@ -1270,15 +1541,18 @@ public sealed class TrailerResolver
                     _logger.LogInformation(
                         "[YouTubeTrailers] Completed bundle for {VideoId} in {Ms}ms ({Mode})",
                         videoId, elapsedMs, urls.Length == 2 ? "adaptive" : "muxed");
+                    EnforceCap(videoId);
                 }
             }
             catch (Exception ex)
             {
-                FailJob(job, JobPhases.Building, $"Build monitor failed: {ex.Message}", null, string.Empty, command);
+                FailJob(job, JobPhases.Building, $"Build monitor failed: {ex.Message}", null, string.Empty, command, FailureClass.Other);
             }
             finally
             {
-                _startSlots.Release();
+                job.DisposeWatchdogs();
+                try { File.Delete(Path.Combine(dir, PidFileName)); } catch { /* gone with the folder */ }
+                _slots.Release(job.Ticket);
                 try { process.Dispose(); } catch { /* ignore */ }
                 job.Process = null;
                 try { job.Cts.Dispose(); } catch { /* ignore */ }
@@ -1295,9 +1569,10 @@ public sealed class TrailerResolver
                 // for WAITERS; the rebuild is the sanctioned retry.
                 if (scheduleFallbackRebuild && Config?.Enabled == true)
                 {
+                    var viewer = job.Ticket.Playback;
                     _ = Task.Run(() => StartIfNeededAsync(
                         videoId, CancellationToken.None, "fallback-edge",
-                        job.Label ?? job.Title, bypassNegativeCache: true));
+                        job.Label ?? job.Title, bypassNegativeCache: true, priority: viewer));
                 }
             }
         });
@@ -1317,24 +1592,126 @@ public sealed class TrailerResolver
     private static int NoSegmentTimeoutSeconds =>
         Math.Clamp(Config?.NoSegmentTimeoutSeconds ?? 20, 5, 120);
 
-    private void StartNoProgressWatchdog(TrailerJob job, Process process)
+    private static int StallTimeoutSeconds =>
+        Math.Clamp(Config?.StallTimeoutSeconds ?? 30, 10, 600);
+
+    /// <summary>
+    /// Three one-shot timers per build, none of them a poll:
+    ///  * no first segment within the configured window (as before);
+    ///  * no new data for <see cref="StallTimeoutSeconds"/> once data has flowed. Re-armed by
+    ///    every progress line that moves forward, so a slow build is never stopped for being
+    ///    slow, only one whose source has gone quiet (ffmpeg's reconnect would wait for ever);
+    ///  * a ceiling far beyond any honest build: an hour, or six times the video's length.
+    /// </summary>
+    private void ArmWatchdogs(TrailerJob job, Process process)
     {
-        _ = Task.Run(async () =>
+        void Stop(StopReason reason, string message)
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(NoSegmentTimeoutSeconds)).ConfigureAwait(false);
-                if (!IsPlayable(job.VideoId) && !process.HasExited && !job.Canceled)
+                if (job.Canceled || job.Stopped != StopReason.None || process.HasExited
+                    || (reason == StopReason.NoFirstSegment && IsPlayable(job.VideoId)))
                 {
-                    job.WatchdogKilled = true;
-                    _logger.LogWarning(
-                        "[YouTubeTrailers] No segment within {Sec}s for {VideoId} — killing stalled build",
-                        NoSegmentTimeoutSeconds, job.VideoId);
-                    try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                    return;
+                }
+                job.Stopped = reason;
+                _logger.LogWarning("[YouTubeTrailers] {Message} for {VideoId} — stopping the build", message, job.VideoId);
+                process.Kill(entireProcessTree: true);
+            }
+            catch { /* already gone */ }
+        }
+
+        var stall = StallTimeoutSeconds;
+        var ceiling = TimeSpan.FromSeconds(Math.Max(3600, (job.DurationSeconds ?? 0) * 6));
+        job.StallMs = stall * 1000;
+        job.FirstSegmentTimer = new Timer(
+            _ => Stop(StopReason.NoFirstSegment, $"No segment within {NoSegmentTimeoutSeconds}s"),
+            null, TimeSpan.FromSeconds(NoSegmentTimeoutSeconds), Timeout.InfiniteTimeSpan);
+        job.StallTimer = new Timer(
+            _ => Stop(StopReason.Stalled, $"No new data for {stall}s"), null, Timeout.Infinite, Timeout.Infinite);
+        job.CeilingTimer = new Timer(
+            _ => Stop(StopReason.TooSlow, $"Not finished after {ceiling.TotalMinutes:0} minutes"),
+            null, ceiling, Timeout.InfiniteTimeSpan);
+    }
+
+    private const string PidFileName = "build.pid";
+
+    /// <summary>Notes which process is writing into a bundle, so a later start can stop it if this server dies first.</summary>
+    private static void WritePidFile(string dir, Process process)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, PidFileName),
+                process.Id.ToString(CultureInfo.InvariantCulture) + "\n"
+                + process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));
+        }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>
+    /// Stops every build. Called when the server stops or restarts: Jellyfin restarts inside
+    /// the same process, so ffmpeg children would otherwise live on under a new instance
+    /// that does not know them.
+    /// </summary>
+    public void Shutdown()
+    {
+        _stopping = true;
+        foreach (var id in _jobs.Keys.ToList())
+        {
+            TryCancel(id);
+        }
+        _state.Flush();
+    }
+
+    /// <summary>
+    /// Start-up cleanup after a crash or a hard kill: stops ffmpeg processes an earlier
+    /// server left writing into the cache, and removes the unfinished bundles they (or a
+    /// clean shutdown) left behind. A pid alone can be reused by an unrelated process, so
+    /// the recorded start time and the process name must match too.
+    /// </summary>
+    public void ReapStrays()
+    {
+        foreach (var dir in OwnBundleDirs().ToList())
+        {
+            var id = Path.GetFileName(dir);
+            try
+            {
+                var pidFile = Path.Combine(dir, PidFileName);
+                if (File.Exists(pidFile) && !IsBuilding(id))
+                {
+                    var parts = File.ReadAllText(pidFile).Split('\n');
+                    if (parts.Length == 2
+                        && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid)
+                        && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var startTicks))
+                    {
+                        try
+                        {
+                            using var stray = Process.GetProcessById(pid);
+                            if (stray.ProcessName.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase)
+                                && Math.Abs(stray.StartTime.ToUniversalTime().Ticks - startTicks) < TimeSpan.TicksPerSecond * 2)
+                            {
+                                _logger.LogWarning("[YouTubeTrailers] Stopping a leftover ffmpeg (pid {Pid}) from an earlier server run", pid);
+                                stray.Kill(entireProcessTree: true);
+                                stray.WaitForExit(5000);
+                            }
+                        }
+                        catch (ArgumentException) { /* no such process */ }
+                        catch (InvalidOperationException) { /* exited meanwhile */ }
+                    }
+                }
+                lock (_jobsSync)
+                {
+                    if (!_jobs.ContainsKey(id) && !HasEndList(id))
+                    {
+                        TryDeleteDir(dir);
+                    }
                 }
             }
-            catch { /* ignore */ }
-        });
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[YouTubeTrailers] start-up cleanup skipped {Dir}", dir);
+            }
+        }
     }
 
     /// <summary>
@@ -1364,7 +1741,11 @@ public sealed class TrailerResolver
             case "out_time_ms":
                 if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var us) && us >= 0)
                 {
-                    Interlocked.Exchange(ref job.OutTimeUs, us);
+                    if (us > Interlocked.Exchange(ref job.OutTimeUs, us))
+                    {
+                        // Data is flowing: push the stall deadline out.
+                        try { job.StallTimer?.Change(job.StallMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+                    }
                 }
                 break;
             case "total_size":
@@ -1385,7 +1766,8 @@ public sealed class TrailerResolver
 
     // ---- Terminal-state helpers ------------------------------------------
 
-    private void FailJob(TrailerJob job, string phase, string reason, int? exitCode, string stderrTail, string command)
+    private void FailJob(
+        TrailerJob job, string phase, string reason, int? exitCode, string stderrTail, string command, FailureClass failureClass)
     {
         job.Failed = true;
         job.Phase = JobPhases.Failed;
@@ -1393,9 +1775,11 @@ public sealed class TrailerResolver
         job.EndedUtc = DateTime.UtcNow;
         var elapsedMs = (long)(job.EndedUtc.Value - job.StartedUtc).TotalMilliseconds;
 
-        _recentFailures[job.VideoId] = new FailureMark(DateTime.UtcNow, reason);
+        _recentEnds[job.VideoId] = job.EndedUtc.Value;
+        _state.RecordFailure(job.VideoId, failureClass, reason, FailureTtl);
         _diagnostics.RecordFailure(new TrailerFailure(
-            job.VideoId, job.Label, phase, job.EndedUtc.Value, exitCode, reason, stderrTail, command, elapsedMs));
+            job.VideoId, job.Label, phase, job.EndedUtc.Value, exitCode, reason, stderrTail, command, elapsedMs,
+            failureClass.ToString()));
         var measured = MeasureBundle(job.VideoId);
         PushHistory(new JobHistoryEntry(
             job.VideoId, job.Label, job.Title, job.Source, "failed",
@@ -1405,11 +1789,12 @@ public sealed class TrailerResolver
         // Jobs that die before ffmpeg starts never reach the exit monitor, so
         // evict here too; the monitor's own removal is a no-op in that case.
         _jobs.TryRemove(new KeyValuePair<string, TrailerJob>(job.VideoId, job));
+        job.Started.TrySetResult(false);
     }
 
     private void CancelJob(TrailerJob job, string reason)
     {
-        _recentCancels[job.VideoId] = DateTime.UtcNow;
+        _recentEnds[job.VideoId] = DateTime.UtcNow;
         job.Canceled = true;
         job.Phase = JobPhases.Canceled;
         job.Error = reason;
@@ -1421,8 +1806,9 @@ public sealed class TrailerResolver
             job.StartedUtc, job.EndedUtc.Value, elapsedMs,
             measured.Bytes, measured.Segments, reason, null, null));
         // A cancel is an explicit admin decision, not evidence the video is bad
-        // — deliberately no negative-cache entry, so the next request retries.
+        // — deliberately no block, so the next request retries.
         _jobs.TryRemove(new KeyValuePair<string, TrailerJob>(job.VideoId, job));
+        job.Started.TrySetResult(false);
     }
 
     // ---- Bundle sidecar ---------------------------------------------------
@@ -1695,7 +2081,8 @@ public sealed class TrailerResolver
         return playlist;
     }
 
-    private readonly record struct FailureMark(DateTime WhenUtc, string Reason);
+    /// <summary>Why the plugin itself stopped a build.</summary>
+    public enum StopReason { None, NoFirstSegment, Stalled, TooSlow }
 
     /// <summary>Phase constants — also the strings the dashboard renders as badges.</summary>
     public static class JobPhases
@@ -1711,8 +2098,9 @@ public sealed class TrailerResolver
     /// <summary>Mutable live state for one in-flight build.</summary>
     public sealed class TrailerJob
     {
-        public TrailerJob(string videoId, string source, string? label)
+        internal TrailerJob(string videoId, string source, string? label, BuildSlots.Ticket ticket)
         {
+            Ticket = ticket;
             VideoId = videoId;
             Source = source;
             Label = label;
@@ -1739,7 +2127,24 @@ public sealed class TrailerResolver
         public volatile string Phase = JobPhases.Resolving;
         public volatile bool Failed;
         public volatile bool Canceled;
-        public volatile bool WatchdogKilled;
+        public volatile StopReason Stopped;
+
+        internal BuildSlots.Ticket Ticket { get; }
+
+        /// <summary>Completes when ffmpeg has started (true) or the build ended before that (false).</summary>
+        public TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Timer? FirstSegmentTimer;
+        internal Timer? StallTimer;
+        internal Timer? CeilingTimer;
+        internal int StallMs;
+
+        internal void DisposeWatchdogs()
+        {
+            FirstSegmentTimer?.Dispose();
+            StallTimer?.Dispose();
+            CeilingTimer?.Dispose();
+        }
 
         // Written by the progress reader thread, read by the dashboard poll —
         // Interlocked because long isn't atomic on 32-bit runtimes.

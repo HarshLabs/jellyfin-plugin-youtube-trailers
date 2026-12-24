@@ -451,7 +451,8 @@ public sealed record TrailerFailure(
     string Reason,
     string StderrTail,
     string Command,
-    long ElapsedMs);
+    long ElapsedMs,
+    string? Class = null);
 
 /// <summary>One stage of a diagnose run. Status is <c>ok</c> / <c>warn</c> / <c>fail</c>.</summary>
 public sealed record DiagStep(string Name, string Status, string Detail, string? Raw);

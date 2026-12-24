@@ -43,10 +43,12 @@ public sealed class PrewarmQueue : IHostedService
     private readonly object _sync = new();
     private readonly List<PendingEntry> _pending = [];
     private readonly HashSet<string> _queuedVideoIds = new(StringComparer.Ordinal);
+    private readonly HashSet<Guid> _queuedItemIds = [];
 
     private CancellationTokenSource? _stopping;
     private Task? _worker;
     private long _processed;
+    private DateTime _lastCapNotice;
     private long _dropped;
 
     public PrewarmQueue(TrailerResolver resolver, ILibraryManager libraryManager, ILogger<PrewarmQueue> logger)
@@ -119,7 +121,7 @@ public sealed class PrewarmQueue : IHostedService
         }
         lock (_sync)
         {
-            if (_pending.Any(p => p.ItemId == itemId))
+            if (_queuedItemIds.Contains(itemId))
             {
                 return false;
             }
@@ -128,6 +130,7 @@ public sealed class PrewarmQueue : IHostedService
                 Interlocked.Increment(ref _dropped);
                 return false;
             }
+            _queuedItemIds.Add(itemId);
             _pending.Add(new PendingEntry(itemId, null, null, source, DateTime.UtcNow + delay));
             return true;
         }
@@ -140,6 +143,7 @@ public sealed class PrewarmQueue : IHostedService
             var n = _pending.Count;
             _pending.Clear();
             _queuedVideoIds.Clear();
+            _queuedItemIds.Clear();
             return n;
         }
     }
@@ -167,6 +171,15 @@ public sealed class PrewarmQueue : IHostedService
         {
             try
             {
+                // While YouTube is challenging this server nothing new can be built; keep
+                // the work queued instead of burning through it.
+                if (_resolver.PausedUntilUtc is { } until)
+                {
+                    var wait = until - DateTime.UtcNow;
+                    await Task.Delay(wait > TimeSpan.FromMinutes(5) ? TimeSpan.FromMinutes(5) : wait > TimeSpan.Zero ? wait : TimeSpan.FromSeconds(1), ct)
+                        .ConfigureAwait(false);
+                    continue;
+                }
                 var entry = TakeNextDue();
                 if (entry is null)
                 {
@@ -206,6 +219,7 @@ public sealed class PrewarmQueue : IHostedService
             }
             var entry = _pending[index];
             _pending.RemoveAt(index);
+            _queuedItemIds.Remove(entry.ItemId);
             return entry;
         }
     }
@@ -221,6 +235,19 @@ public sealed class PrewarmQueue : IHostedService
         if (entry.VideoId is not null)
         {
             await BuildAsync(entry.VideoId, entry.Label, entry.Source, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // Automatic caching stops near the size limit: past it every new trailer would
+        // evict another one, only to be fetched again later.
+        if (_resolver.CacheNearCap())
+        {
+            if (DateTime.UtcNow - _lastCapNotice > TimeSpan.FromHours(6))
+            {
+                _lastCapNotice = DateTime.UtcNow;
+                _logger.LogInformation(
+                    "[YouTubeTrailers] The trailer cache is at its size limit; new media is not cached automatically until space frees up. Trailers are still built when someone opens them.");
+            }
             return;
         }
 

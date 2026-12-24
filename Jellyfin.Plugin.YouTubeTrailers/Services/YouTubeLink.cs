@@ -14,7 +14,7 @@ public static class YouTubeLink
     // A YouTube ID is exactly 11 chars of [A-Za-z0-9_-]. Same pattern the
     // resolver validates with; kept here so callers can pre-filter without
     // reaching into TrailerResolver.
-    private static readonly Regex IdPattern = new("^[A-Za-z0-9_-]{11}$", RegexOptions.Compiled);
+    private static readonly Regex IdPattern = new(@"^[A-Za-z0-9_-]{11}\z", RegexOptions.Compiled);
 
     // watch?v= / youtu.be/ / embed/ / shorts/ / v/ / live/ — the ID is always
     // the 11-char token right after the marker. Anchoring on the marker (not

@@ -28,6 +28,9 @@ public sealed class ToolRunner
     private readonly YtDlpManager _ytDlp;
     private readonly ILogger<ToolRunner> _logger;
 
+    private static readonly System.Text.RegularExpressions.Regex UserInfoPattern = new(
+        @"(?<=://)[^/@\s]+@", System.Text.RegularExpressions.RegexOptions.Compiled);
+
     public ToolRunner(IMediaEncoder mediaEncoder, YtDlpManager ytDlp, ILogger<ToolRunner> logger)
     {
         _mediaEncoder = mediaEncoder;
@@ -174,6 +177,9 @@ public sealed class ToolRunner
 
         static string Shorten(string a)
         {
+            // A proxy URL may carry a user name and password; this text reaches the
+            // failure log, the server log and the admin API.
+            a = UserInfoPattern.Replace(a, "***@");
             if (a.Length <= 120 || !a.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
                 return a;
@@ -247,7 +253,25 @@ public sealed class ToolRunner
         bool TimedOut)
     {
         public bool Ok => Urls.Length is 1 or 2;
+
+        /// <summary>yt-dlp's live_status: not_live, was_live, is_live, is_upcoming, post_live; null when unknown.</summary>
+        public string? LiveStatus { get; init; }
+
+        public string? VideoCodec { get; init; }
+
+        public string? AudioCodec { get; init; }
     }
+
+    /// <summary>
+    /// The YouTube client used for the one retry after an extractor-class failure. yt-dlp's
+    /// defaults are tv_samsung and visionos (yt_dlp/extractor/youtube/_video.py); android_vr
+    /// is a different code path that needs no JavaScript runtime.
+    /// </summary>
+    internal const string AlternateClientArg = "youtube:player_client=android_vr";
+
+    /// <summary>False when the admin already chose a client in the extra arguments; theirs is not overridden.</summary>
+    public static bool CanTryAlternateClient =>
+        Plugin.Instance?.Configuration.YtDlpArguments?.Contains("player_client", StringComparison.OrdinalIgnoreCase) != true;
 
     /// <summary>
     /// Runs the production resolve: the admin's format selector, plus title and
@@ -287,17 +311,28 @@ public sealed class ToolRunner
     private static string HeightCappedSelector(int height) =>
         $"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best";
 
-    public async Task<ResolvedVideo> ResolveVideoAsync(string videoId, CancellationToken ct)
+    public async Task<ResolvedVideo> ResolveVideoAsync(string videoId, CancellationToken ct, bool alternateClient = false)
     {
         var cfg = Plugin.Instance?.Configuration;
         var selector = FormatSelectorFor(cfg);
 
-        var psi = YtDlpPsi(
+        var args = new List<string>
+        {
             "-f", selector,
             "--print", "%(duration)j",
             "--print", "%(title)j",
+            "--print", "%(live_status)j",
+            "--print", "%(vcodec)j",
+            "--print", "%(acodec)j",
             "--print", "%(urls)s",
-            $"https://www.youtube.com/watch?v={videoId}");
+        };
+        if (alternateClient)
+        {
+            args.Add("--extractor-args");
+            args.Add(AlternateClientArg);
+        }
+        args.Add($"https://www.youtube.com/watch?v={videoId}");
+        var psi = YtDlpPsi(args.ToArray());
         if (psi is null)
         {
             return new ResolvedVideo([], null, null, -1,
@@ -331,7 +366,12 @@ public sealed class ToolRunner
 
         double? duration = meta.Count > 0 ? ParseJsonNumber(meta[0]) : null;
         string? title = meta.Count > 1 ? ParseJsonString(meta[1]) : null;
-        return new ResolvedVideo(urls.ToArray(), duration, title, exit, stderr, command, timedOut);
+        return new ResolvedVideo(urls.ToArray(), duration, title, exit, stderr, command, timedOut)
+        {
+            LiveStatus = meta.Count > 2 ? ParseJsonString(meta[2]) : null,
+            VideoCodec = meta.Count > 3 ? ParseJsonString(meta[3]) : null,
+            AudioCodec = meta.Count > 4 ? ParseJsonString(meta[4]) : null,
+        };
     }
 
     /// <summary>Parses a <c>%(field)j</c> value as a number; yt-dlp emits bare <c>null</c> / <c>NA</c> for missing fields.</summary>

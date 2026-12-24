@@ -50,7 +50,7 @@ public sealed class TrailerHlsController : ControllerBase
     [HttpHead("health")]
     public IActionResult Health()
     {
-        _logger.LogInformation("[YouTubeTrailers] health {Method} from UA='{UA}'",
+        _logger.LogDebug("[YouTubeTrailers] health {Method} from UA='{UA}'",
             Request.Method, Request.Headers.UserAgent.ToString());
         if (Plugin.Instance is null || !Plugin.Instance.Configuration.Enabled)
         {
@@ -74,10 +74,13 @@ public sealed class TrailerHlsController : ControllerBase
     [HttpHead("{videoId}/main.m3u8")]
     [Produces("application/vnd.apple.mpegurl")]
     public async Task<IActionResult> GetPlaylist(
-        [FromRoute] string videoId, [FromQuery] bool complete, [FromQuery] int? startWait, CancellationToken cancellationToken)
+        [FromRoute] string videoId, [FromQuery(Name = "complete")] string? completeParam, [FromQuery] int? startWait, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("[YouTubeTrailers] main.m3u8 {Method} for {VideoId} | UA='{UA}'",
+        // Debug: a player reloads a still-building playlist every few seconds.
+        _logger.LogDebug("[YouTubeTrailers] main.m3u8 {Method} for {VideoId} | UA='{UA}'",
             Request.Method, videoId, Request.Headers.UserAgent.ToString());
+        // "true" is what the apps send; "1" is what the documentation used to say.
+        var complete = completeParam == "1" || (bool.TryParse(completeParam, out var parsed) && parsed);
         if (Plugin.Instance is null || !Plugin.Instance.Configuration.Enabled)
         {
             return NotFound();
@@ -87,7 +90,7 @@ public sealed class TrailerHlsController : ControllerBase
             return NotFound();
         }
 
-        if (!await _resolver.StartIfNeededAsync(videoId, cancellationToken).ConfigureAwait(false))
+        if (!await _resolver.StartIfNeededAsync(videoId, cancellationToken, requester: Requester()).ConfigureAwait(false))
         {
             return NotFound();
         }
@@ -155,9 +158,12 @@ public sealed class TrailerHlsController : ControllerBase
             // ffmpeg may not have written this segment yet — wait while the job runs.
             if (!await _resolver.WaitForFileAsync(videoId, file, cancellationToken).ConfigureAwait(false))
             {
+                // A finished bundle with a file missing: have it checked on its next request.
+                _resolver.ReportMissing(videoId);
                 return NotFound();
             }
         }
+        _resolver.TouchServed(videoId);
 
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return File(stream, "video/mp4", enableRangeProcessing: true);
@@ -182,9 +188,16 @@ public sealed class TrailerHlsController : ControllerBase
 
         // Detached from the request lifetime — must not be cancelled when the
         // POST returns. Errors are logged inside the resolver.
-        _ = Task.Run(() => _resolver.StartIfNeededAsync(videoId, CancellationToken.None, "prewarm"));
+        var requester = Requester();
+        _ = Task.Run(() => _resolver.StartIfNeededAsync(videoId, CancellationToken.None, "prewarm", requester: requester));
         return Accepted();
     }
+
+    /// <summary>The signed-in user, for the per-user build limit.</summary>
+    private string Requester() =>
+        User.FindFirst("Jellyfin-UserId")?.Value
+        ?? HttpContext.Connection.RemoteIpAddress?.ToString()
+        ?? "unknown";
 
     private static string ExtractToken(HttpRequest request)
     {

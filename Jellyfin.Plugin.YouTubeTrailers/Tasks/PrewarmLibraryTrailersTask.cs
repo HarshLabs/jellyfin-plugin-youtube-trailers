@@ -113,6 +113,20 @@ public sealed class PrewarmLibraryTrailersTask : IScheduledTask
         {
             cancellationToken.ThrowIfCancellationRequested();
             var t = candidates[i];
+            if (_resolver.PausedUntilUtc is { } until)
+            {
+                _logger.LogWarning(
+                    "[YouTubeTrailers] Library trailer sweep stopped after {Done} of {Count}: YouTube is challenging this server; lookups are paused until {Until:u}",
+                    i, candidates.Count, until);
+                break;
+            }
+            if (_resolver.CacheNearCap())
+            {
+                _logger.LogInformation(
+                    "[YouTubeTrailers] Library trailer sweep stopped after {Done} of {Count}: the cache is at its size limit",
+                    i, candidates.Count);
+                break;
+            }
 
             // StartIfNeededAsync blocks on the build-slot semaphore, so this
             // serial loop keeps exactly MaxConcurrentBuilds jobs in flight

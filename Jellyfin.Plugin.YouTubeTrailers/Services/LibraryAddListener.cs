@@ -68,13 +68,17 @@ public sealed class LibraryAddListener : IHostedService
         {
             return;
         }
-        if (e.Item is not BaseItem item || item.IsFolder || item.IsVirtualItem)
+        if (e.Item is not BaseItem item || item.IsVirtualItem)
         {
             return;
         }
+        // The kinds that carry trailer links (same list as TrailerIndex). By exact type:
+        // a Series is a folder, and Episode and Trailer derive from Video, so neither an
+        // "is folder" nor an "is Video" test picks the right items.
         if (item is not (MediaBrowser.Controller.Entities.Movies.Movie
             or MediaBrowser.Controller.Entities.TV.Series
-            or MediaBrowser.Controller.Entities.Video))
+            or MediaBrowser.Controller.Entities.MusicVideo)
+            && item.GetType() != typeof(Video))
         {
             return;
         }
