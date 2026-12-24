@@ -478,6 +478,7 @@
                         <button type="button" class="ytt-btn ytt-btn-secondary ytt-btn-sm" id="yttRefreshStats">Refresh</button>
                     </div>
                     <div class="ytt-stat-grid" id="yttStatGrid"></div>
+                    <div id="yttHealthLine" class="ytt-label-help" style="margin-top:.6em;"></div>
                 </div>
 
                 <!-- ── Active jobs (live) ─────────────────────────────── -->
@@ -897,6 +898,22 @@
                         <input id="NoSegmentTimeoutSeconds" type="number" class="ytt-input" min="5" max="120" />
                     </div>
 
+                    <div class="ytt-form-row">
+                        <div class="ytt-label">
+                            <span class="ytt-label-name">Stall timeout (seconds)</span>
+                            <span class="ytt-label-help">Stops a build when no new data has arrived for this long. A slow build is never stopped for being slow, only one whose source has gone quiet.</span>
+                        </div>
+                        <input id="StallTimeoutSeconds" type="number" class="ytt-input" min="10" max="600" />
+                    </div>
+
+                    <div class="ytt-form-row">
+                        <div class="ytt-label">
+                            <span class="ytt-label-name">Maximum trailer length (minutes)</span>
+                            <span class="ytt-label-help">Videos longer than this are not built, so a wrong link (a full film, a ten-hour loop) can't fill the cache. 0 = no limit. Live streams are never built.</span>
+                        </div>
+                        <input id="MaxDurationMinutes" type="number" class="ytt-input" min="0" max="600" />
+                    </div>
+
                     <div class="ytt-form-row toggle">
                         <div class="ytt-label">
                             <span class="ytt-label-name">Verbose logging</span>
@@ -1102,9 +1119,33 @@
             s.LibraryTrailerLinks + ' YouTube link(s) across ' + s.Libraries.length + ' librar' +
             (s.Libraries.length === 1 ? 'y' : 'ies') + ' · index built ' + fmtAgo(s.IndexBuiltUtc);
 
+        // Outcome counters, and anything the admin should know about the server's state.
+        // Plain text: every value here goes through textContent.
+        var health = [];
+        if (s.Health && s.Health.State === 'paused') {
+            health.push('YouTube is challenging or rate-limiting this server: new lookups are paused until ' +
+                new Date(s.Health.RetryAfterUtc).toLocaleTimeString() + '. Cached trailers still play. "Retry blocked videos" ends the pause.');
+        } else if (s.Health && s.Health.State === 'degraded') {
+            health.push('Degraded: ' + ({ no_ytdlp: 'no usable yt-dlp', disk_full: 'the cache drive is full',
+                builds_failing: 'recent builds are all failing; see the failure log' }[s.Health.Reason] || s.Health.Reason) + '.');
+        }
+        if (s.Counters) {
+            var failedBy = s.Counters.Failed || {};
+            var failed = Object.keys(failedBy).map(function (k) { return failedBy[k] + ' ' + k; });
+            var failedTotal = Object.keys(failedBy).reduce(function (n, k) { return n + failedBy[k]; }, 0);
+            var total = s.Counters.Completed + failedTotal;
+            health.push('Since ' + new Date(s.Counters.SinceUtc).toLocaleDateString() + ': ' + s.Counters.Completed + ' of ' + total +
+                ' builds succeeded' + (total > 0 ? ' (' + Math.round(s.Counters.Completed * 100 / total) + '%)' : '') +
+                (failed.length ? '; failed: ' + failed.join(', ') : '') +
+                (s.Counters.RecoveredByRetry ? '; ' + s.Counters.RecoveredByRetry + ' rescued by the alternate YouTube client' : '') + '.');
+        }
+        (s.Notes || []).forEach(function (n) { health.push(n); });
+        document.querySelector('#yttHealthLine').textContent = health.join(' ');
+
         var state = document.querySelector('#yttPluginState');
-        state.textContent = s.Enabled ? 'Enabled' : 'Disabled';
-        state.className = 'ytt-badge ' + (s.Enabled ? 'ytt-badge-ok' : 'ytt-badge-fail');
+        var unwell = s.Health && s.Health.State !== 'ready';
+        state.textContent = !s.Enabled ? 'Disabled' : unwell ? (s.Health.State === 'paused' ? 'Paused' : 'Degraded') : 'Enabled';
+        state.className = 'ytt-badge ' + (!s.Enabled ? 'ytt-badge-fail' : unwell ? 'ytt-badge-warn' : 'ytt-badge-ok');
 
         var hint = document.querySelector('#yttConcurrencyHint');
         if (hint) hint.textContent = 'This server reports ' + s.CpuCores + ' logical core(s).';
@@ -1755,7 +1796,8 @@
                        'QualityPreset', 'CookiesFromBrowser', 'CookiesFile'];
     var NUM_FIELDS  = ['ResolveTimeoutSeconds', 'MaxConcurrentBuilds', 'MaxAgeDays', 'MaxCacheGigabytes',
                        'LibraryAddDelaySeconds', 'MaxPrewarmPerRun', 'FailureCacheMinutes',
-                       'NoSegmentTimeoutSeconds', 'CompleteWaitSeconds', 'SafeStartWaitSeconds'];
+                       'NoSegmentTimeoutSeconds', 'CompleteWaitSeconds', 'SafeStartWaitSeconds',
+                       'StallTimeoutSeconds', 'MaxDurationMinutes'];
     var FLOAT_FIELDS = ['BuildSpeedLimit'];
 
     function loadConfig() {

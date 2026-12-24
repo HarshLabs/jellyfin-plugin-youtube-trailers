@@ -18,7 +18,7 @@ public sealed class TrailerHlsController : ControllerBase
     private static readonly string PluginVersion =
         typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "unknown";
 
-    private static readonly string[] Features = ["hls", "prewarm", "complete-vod"];
+    private static readonly string[] Features = ["hls", "prewarm", "complete-vod", "health-state"];
 
     /// <summary>
     /// Capability probe payload returned by <see cref="Health"/>.
@@ -31,7 +31,10 @@ public sealed class TrailerHlsController : ControllerBase
         [property: JsonPropertyName("status")] string Status,
         [property: JsonPropertyName("plugin")] string Plugin,
         [property: JsonPropertyName("version")] string Version,
-        [property: JsonPropertyName("features")] string[] Features);
+        [property: JsonPropertyName("features")] string[] Features,
+        [property: JsonPropertyName("state")] string State,
+        [property: JsonPropertyName("reason")] string? Reason,
+        [property: JsonPropertyName("retryAfter")] DateTime? RetryAfterUtc);
 
     private readonly TrailerResolver _resolver;
     private readonly ILogger<TrailerHlsController> _logger;
@@ -61,7 +64,15 @@ public sealed class TrailerHlsController : ControllerBase
         // `Features` lets a client detect optional behaviour without version
         // sniffing. Read from our OWN assembly rather than BasePlugin.Version,
         // whose signature differs across Jellyfin major versions.
-        return Ok(new HealthResponse("ready", "YouTubeTrailers", PluginVersion, Features));
+        //
+        // Always 200 while the plugin is enabled, and "status" stays "ready": the shipped
+        // apps take any 200 as "the plugin is here" and cache that, and cached trailers do
+        // still play. What a newer client can act on is "state": ready, paused (YouTube is
+        // challenging this server; new trailers answer 404 at once until retryAfter) or
+        // degraded (reason: no_ytdlp, disk_full, builds_failing).
+        var health = _resolver.Health();
+        return Ok(new HealthResponse("ready", "YouTubeTrailers", PluginVersion, Features,
+            health.State, health.Reason, health.RetryAfterUtc));
     }
 
     /// <summary>

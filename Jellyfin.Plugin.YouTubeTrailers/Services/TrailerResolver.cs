@@ -566,6 +566,31 @@ public sealed class TrailerResolver
         return _state.ClearBlock(videoId);
     }
 
+    /// <summary>
+    /// What a client or the dashboard should know about the plugin's ability to deliver new
+    /// trailers right now. Cheap: no process is started and no cache walk is done.
+    /// </summary>
+    public HealthInfo Health()
+    {
+        if (_state.Pause is { Paused: true } pause)
+        {
+            return new HealthInfo("paused", "bot_check", pause.UntilUtc);
+        }
+        if (!_ytDlp.HasUsable)
+        {
+            return new HealthInfo("degraded", "no_ytdlp", null);
+        }
+        if (FreeBytes() < HardMinFreeBytes)
+        {
+            return new HealthInfo("degraded", "disk_full", null);
+        }
+        return _state.BuildsFailing
+            ? new HealthInfo("degraded", "builds_failing", null)
+            : new HealthInfo("ready", null, null);
+    }
+
+    public TrailerState.CounterSnapshot Counters => _state.Counters;
+
     /// <summary>When new lookups resume, if YouTube is challenging this server right now.</summary>
     public DateTime? PausedUntilUtc => _state.Pause is { Paused: true } pause ? pause.UntilUtc : null;
 
@@ -2156,6 +2181,9 @@ public sealed class TrailerResolver
             Phase is JobPhases.Completed or JobPhases.Failed or JobPhases.Canceled;
     }
 }
+
+/// <summary>ready, paused (YouTube is challenging this server) or degraded, with a reason code.</summary>
+public sealed record HealthInfo(string State, string? Reason, DateTime? RetryAfterUtc);
 
 /// <summary>Serializable view of a live build for the dashboard.</summary>
 public sealed record JobSnapshot(

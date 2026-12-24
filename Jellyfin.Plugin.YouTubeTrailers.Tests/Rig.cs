@@ -38,10 +38,10 @@ public sealed class Rig : IDisposable
         Encoder.EncoderPath.Returns("ffmpeg");
         HttpFactory = Substitute.For<IHttpClientFactory>();
         Library = Substitute.For<ILibraryManager>();
-        YtDlp = new YtDlpManager(Paths, HttpFactory, NullLogger<YtDlpManager>.Instance);
+        State = new TrailerState(Paths, NullLogger<TrailerState>.Instance);
+        YtDlp = new YtDlpManager(Paths, HttpFactory, NullLogger<YtDlpManager>.Instance, State);
         Tools = new ToolRunner(Encoder, YtDlp, NullLogger<ToolRunner>.Instance);
         Diagnostics = new TrailerDiagnostics(Tools, HttpFactory, NullLogger<TrailerDiagnostics>.Instance);
-        State = new TrailerState(Paths, NullLogger<TrailerState>.Instance);
         Resolver = new TrailerResolver(NullLogger<TrailerResolver>.Instance, Paths, YtDlp, Tools, Diagnostics, State);
         Queue = new PrewarmQueue(Resolver, Library, NullLogger<PrewarmQueue>.Instance);
     }

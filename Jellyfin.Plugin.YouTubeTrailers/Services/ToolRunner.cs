@@ -36,6 +36,142 @@ public sealed class ToolRunner
         _mediaEncoder = mediaEncoder;
         _ytDlp = ytDlp;
         _logger = logger;
+        _ytDlp.Canary = RunCanaryAsync;
+    }
+
+    /// <summary>
+    /// The video the canary looks up: "Me at the zoo", the first video on YouTube. Public,
+    /// 19 seconds, and as permanent as anything there.
+    /// </summary>
+    internal const string CanaryVideoId = "jNQXAC9IVRw";
+
+    /// <summary>
+    /// One real lookup with the given yt-dlp binary and the plugin's own settings. Only an
+    /// answer that reached YouTube and could not be understood counts against the binary;
+    /// a network error, a bot check or anything about the video itself is inconclusive.
+    /// </summary>
+    private async Task<YtDlpManager.CanaryResult> RunCanaryAsync(string exe, CancellationToken ct)
+    {
+        var psi = YtDlpPsiFor(exe, "-f", FormatSelectorFor(Plugin.Instance?.Configuration), "--print", "%(urls)s",
+            $"https://www.youtube.com/watch?v={CanaryVideoId}");
+        var (exit, stdout, stderr, timedOut) = await RunWithTimeoutAsync(psi, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
+        if (exit == 0 && stdout.Contains("http", StringComparison.OrdinalIgnoreCase))
+        {
+            return YtDlpManager.CanaryResult.Pass;
+        }
+        var failure = FailureClassifier.Classify(stderr, timedOut);
+        _logger.LogInformation("[YouTubeTrailers] yt-dlp test lookup with {Exe}: {Class} — {Error}",
+            Path.GetFileName(exe), failure, TailLines(stderr, 1));
+        return failure is FailureClass.Extractor or FailureClass.Other
+            ? YtDlpManager.CanaryResult.Fail
+            : YtDlpManager.CanaryResult.Inconclusive;
+    }
+
+    // ── JavaScript runtime ─────────────────────────────────────────────────
+
+    private readonly object _jsSync = new();
+    private Task<JsRuntime>? _jsProbe;
+    private DateTime _jsProbedUtc;
+
+    /// <summary>A JavaScript runtime yt-dlp can use for YouTube. <c>Name</c> is deno, node or null.</summary>
+    public sealed record JsRuntime(string? Name, string? Version);
+
+    /// <summary>
+    /// Which JavaScript runtime is installed, looked up at most every six hours and never on
+    /// a request's path: callers get the last answer (none, until the first probe finishes).
+    ///
+    /// yt-dlp needs one for YouTube's full set of clients; without it it falls back to a
+    /// limited mode it calls deprecated. It uses deno by itself when deno is on the PATH.
+    /// Node.js (22 or newer) must be named with --js-runtimes, which <see cref="YtDlpPsiFor"/>
+    /// does when only node is found. The plugin never downloads a runtime.
+    /// </summary>
+    public JsRuntime DetectedJsRuntime()
+    {
+        Task<JsRuntime> probe;
+        lock (_jsSync)
+        {
+            if (_jsProbe is null || (_jsProbe.IsCompleted && DateTime.UtcNow - _jsProbedUtc > TimeSpan.FromHours(6)))
+            {
+                _jsProbedUtc = DateTime.UtcNow;
+                _jsProbe = Task.Run(ProbeJsRuntimeAsync);
+            }
+            probe = _jsProbe;
+        }
+        return probe.IsCompletedSuccessfully ? probe.Result : new JsRuntime(null, null);
+    }
+
+    private static async Task<JsRuntime> ProbeJsRuntimeAsync()
+    {
+        var deno = await ProbeVersionAsync("deno", ["--version"], TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+        if (deno.Ok)
+        {
+            return new JsRuntime("deno", deno.Version);
+        }
+        var node = await ProbeVersionAsync("node", ["--version"], TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+        // "v22.17.0": yt-dlp supports Node.js 22 and newer.
+        if (node.Ok && int.TryParse(node.Version!.TrimStart('v').Split('.')[0], out var major) && major >= 22)
+        {
+            return new JsRuntime("node", node.Version);
+        }
+        return new JsRuntime(null, null);
+    }
+
+    private static readonly string[] YtDlpConfigFiles =
+    [
+        "/etc/yt-dlp.conf", "/etc/yt-dlp/config", "/etc/yt-dlp/config.txt",
+    ];
+
+    /// <summary>The yt-dlp configuration files this server would make yt-dlp read (its documented user and system locations).</summary>
+    internal static IEnumerable<string> YtDlpConfigFilesInUse()
+    {
+        var candidates = new List<string>(YtDlpConfigFiles);
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var config = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (string.IsNullOrEmpty(config) && !string.IsNullOrEmpty(home))
+        {
+            config = Path.Combine(home, ".config");
+        }
+        var appData = Environment.GetEnvironmentVariable("APPDATA");
+        foreach (var root in new[] { config, appData })
+        {
+            if (!string.IsNullOrEmpty(root))
+            {
+                candidates.Add(Path.Combine(root, "yt-dlp.conf"));
+                candidates.Add(Path.Combine(root, "yt-dlp", "config"));
+                candidates.Add(Path.Combine(root, "yt-dlp", "config.txt"));
+            }
+        }
+        if (!string.IsNullOrEmpty(home))
+        {
+            candidates.Add(Path.Combine(home, "yt-dlp.conf"));
+            candidates.Add(Path.Combine(home, "yt-dlp.conf.txt"));
+            candidates.Add(Path.Combine(home, ".yt-dlp", "config"));
+            candidates.Add(Path.Combine(home, ".yt-dlp", "config.txt"));
+        }
+        return candidates.Where(File.Exists);
+    }
+
+    /// <summary>Things about this server's setup the admin should know, for the plugin's page. Plain sentences.</summary>
+    public IReadOnlyList<string> Notes()
+    {
+        var notes = new List<string>();
+        var cfg = Plugin.Instance?.Configuration;
+        var js = DetectedJsRuntime();
+        notes.Add(js.Name switch
+        {
+            "deno" => $"JavaScript runtime for yt-dlp: {js.Version}.",
+            "node" => $"JavaScript runtime for yt-dlp: Node.js {js.Version}.",
+            _ => "No JavaScript runtime (deno, or Node.js 22+) was found on this server. yt-dlp works without one today, in a limited mode it calls deprecated; installing deno where Jellyfin runs (inside the container, for Docker) keeps trailers working if YouTube drops that mode.",
+        });
+        foreach (var file in YtDlpConfigFilesInUse())
+        {
+            notes.Add($"yt-dlp also reads the configuration file {file} on this server; its options apply to every lookup the plugin makes.");
+        }
+        if (cfg?.Proxy?.TrimStart().StartsWith("socks", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            notes.Add("The proxy is a SOCKS proxy. yt-dlp uses it, but ffmpeg cannot, so the video itself is downloaded without the proxy; use an HTTP proxy to cover both.");
+        }
+        return notes;
     }
 
     public string? ResolveYtDlp() => _ytDlp.Resolve();
@@ -85,10 +221,12 @@ public sealed class ToolRunner
     public ProcessStartInfo? YtDlpPsi(params string[] extraArgs)
     {
         var path = ResolveYtDlp();
-        if (path is null)
-        {
-            return null;
-        }
+        return path is null ? null : YtDlpPsiFor(path, extraArgs);
+    }
+
+    /// <summary>The same invocation with a specific binary (the canary tests a staged or previous copy).</summary>
+    public ProcessStartInfo YtDlpPsiFor(string path, params string[] extraArgs)
+    {
         var cfg = Plugin.Instance?.Configuration;
         var psi = new ProcessStartInfo
         {
@@ -115,6 +253,14 @@ public sealed class ToolRunner
         {
             psi.ArgumentList.Add("--cookies-from-browser");
             psi.ArgumentList.Add(cfg.CookiesFromBrowser);
+        }
+        // Only node needs naming: yt-dlp finds deno by itself. Left alone when the admin
+        // set the runtimes in the extra arguments.
+        if (DetectedJsRuntime().Name == "node"
+            && cfg?.YtDlpArguments?.Contains("js-runtimes", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            psi.ArgumentList.Add("--js-runtimes");
+            psi.ArgumentList.Add("node");
         }
         // Admin free-form args go last so they can override anything above.
         foreach (var arg in SplitArgs(cfg?.YtDlpArguments))

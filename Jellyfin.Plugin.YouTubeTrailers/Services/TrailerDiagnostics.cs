@@ -138,6 +138,11 @@ public sealed class TrailerDiagnostics
                 : $"{ytDlpPath} did not report a version: {ytDlpProbe.Detail} The stages below run the binary for real — if they pass, only the version check is affected.",
             null));
 
+        foreach (var note in _tools.Notes())
+        {
+            steps.Add(new DiagStep("Server setup", "ok", note, null));
+        }
+
         var ffmpegPath = _tools.ResolveFfmpeg();
         var ffmpegProbe = ffmpegPath is null
             ? new ToolRunner.VersionProbe(null, "no ffmpeg path could be resolved.")

@@ -11,6 +11,8 @@
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <Deterministic>true</Deterministic>
     <DebugType>embedded</DebugType>
+    <!-- A log template with more placeholders than arguments is dropped silently at run time. -->
+    <WarningsAsErrors>$(WarningsAsErrors);CA2017</WarningsAsErrors>
   </PropertyGroup>
 
   <ItemGroup>

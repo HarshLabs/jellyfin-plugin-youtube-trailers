@@ -112,7 +112,10 @@ public sealed class TrailerAdminController : ControllerBase
             libraries,
             snapshot.BuiltUtc,
             snapshot.Error,
-            DateTime.UtcNow);
+            DateTime.UtcNow,
+            _resolver.Health(),
+            _resolver.Counters,
+            _tools.Notes());
     }
 
     /// <summary>Installed yt-dlp version + which binary is in use (managed vs configured).</summary>
@@ -526,7 +529,10 @@ public sealed class TrailerAdminController : ControllerBase
         IReadOnlyList<LibraryCoverage> Libraries,
         DateTime IndexBuiltUtc,
         string? IndexError,
-        DateTime ServerUtc);
+        DateTime ServerUtc,
+        HealthInfo Health,
+        TrailerState.CounterSnapshot Counters,
+        IReadOnlyList<string> Notes);
 
     public sealed record LibraryCoverage(
         Guid Id, string Name, int TotalItems, int ItemsWithTrailers, int CachedTrailers);
