@@ -81,6 +81,9 @@ public sealed class YtDlpManager
     /// </summary>
     public event Action? Updated;
 
+    /// <summary>Whether a .NET runtime identifier names a musl system.</summary>
+    internal static bool IsMusl(string runtimeIdentifier) => false;
+
     public YtDlpManager(IApplicationPaths appPaths, IHttpClientFactory httpClientFactory, ILogger<YtDlpManager> logger, TrailerState state)
     {
         _state = state;

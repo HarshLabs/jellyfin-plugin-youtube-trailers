@@ -151,6 +151,8 @@ public sealed class Rig : IDisposable
           live*) ok 0 is_live avc1.640028 mp4a.40.2;;
           long*) ok 36000 not_live avc1.640028 mp4a.40.2;;
           vp9o*) ok 60 not_live vp09.00.40.08 opus;;
+          r429*) echo "ERROR: [youtube] $id: Unable to download webpage: HTTP Error 429: Too Many Requests" >&2; exit 1;;
+          ubot*) [ "$alt" = yes ] && { echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot." >&2; exit 1; }; echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1;;
           bot0*) echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication." >&2; exit 1;;
           gone*) echo "ERROR: [youtube] $id: Video unavailable. This video has been removed by the uploader" >&2; exit 1;;
           retd*) [ "$alt" = yes ] && { ok 60 not_live avc1.640028 mp4a.40.2; exit 0; }; echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1;;

@@ -18,7 +18,7 @@ public class YtDlpUpdateTests
 {
     private static readonly CancellationToken None = CancellationToken.None;
 
-    private sealed class FakeGitHub : HttpMessageHandler
+    internal sealed class FakeGitHub : HttpMessageHandler
     {
         public string Latest = "2026.12.01";
         public string Asset = "yt-dlp_linux";

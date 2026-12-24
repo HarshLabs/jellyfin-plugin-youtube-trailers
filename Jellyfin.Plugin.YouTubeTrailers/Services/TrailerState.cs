@@ -67,7 +67,7 @@ public sealed class TrailerState
     }
 
     /// <summary>Records a failed build and returns how long the video is skipped for.</summary>
-    public Mark RecordFailure(string videoId, FailureClass failureClass, string reason, TimeSpan defaultTtl)
+    public Mark RecordFailure(string videoId, FailureClass failureClass, string reason, TimeSpan defaultTtl, bool rateLimited = false)
     {
         lock (_sync)
         {

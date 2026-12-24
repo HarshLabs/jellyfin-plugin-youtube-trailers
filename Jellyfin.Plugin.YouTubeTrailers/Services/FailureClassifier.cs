@@ -95,6 +95,14 @@ public static class FailureClassifier
         return FailureClass.Other;
     }
 
+    /// <summary>
+    /// Whether the output is YouTube plainly saying this address is rate-limited (HTTP 429,
+    /// or yt-dlp's "rate-limited by YouTube for up to an hour"), as opposed to the
+    /// "confirm you're not a bot" prompt, which single videos also get.
+    /// </summary>
+    public static bool IsRateLimit(string? errorOutput) =>
+        Has(errorOutput ?? string.Empty, ["http error 429", "too many requests", "rate-limited by youtube"]);
+
     private static bool Has(string text, string[] phrases)
     {
         foreach (var phrase in phrases)

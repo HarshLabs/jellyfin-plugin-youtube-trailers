@@ -989,9 +989,16 @@ public sealed class TrailerResolver
         return false;
     }
 
+    /// <summary>Stands in for the drive query in tests.</summary>
+    internal Func<long?>? FreeBytesProbe { get; set; }
+
     /// <summary>Free space on the cache drive, or null when it can't be read (then nothing is refused).</summary>
     public long? FreeBytes()
     {
+        if (FreeBytesProbe is not null)
+        {
+            return FreeBytesProbe();
+        }
         try
         {
             var root = CacheRoot;
