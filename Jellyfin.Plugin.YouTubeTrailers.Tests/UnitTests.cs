@@ -131,8 +131,8 @@ public class TrailerStateTests
         var minutes = new List<double>();
         for (var i = 0; i < 4; i++)
         {
-            rig.State.RecordFailure("bot00000001", FailureClass.BotCheck, "bot", TenMinutes);
-            rig.State.RecordFailure("bot00000002", FailureClass.BotCheck, "bot", TenMinutes); // same wave: no escalation
+            rig.State.RecordFailure("r4290000001", FailureClass.BotCheck, "429", TenMinutes, rateLimited: true);
+            rig.State.RecordFailure("r4290000002", FailureClass.BotCheck, "429", TenMinutes, rateLimited: true); // same wave: no escalation
             var pause = rig.State.Pause;
             Assert.True(pause.Paused);
             minutes.Add((pause.UntilUtc - now).TotalMinutes);
@@ -142,7 +142,7 @@ public class TrailerStateTests
         Assert.Equal(new[] { 15.0, 60, 360, 360 }, minutes);
 
         rig.State.RecordSuccess("okay0000001");
-        rig.State.RecordFailure("bot00000001", FailureClass.BotCheck, "bot", TenMinutes);
+        rig.State.RecordFailure("r4290000001", FailureClass.BotCheck, "429", TenMinutes, rateLimited: true);
         Assert.Equal(15, (rig.State.Pause.UntilUtc - now).TotalMinutes);
 
         // A build that was already running when the challenge came finishes: the pause stays.

@@ -110,9 +110,11 @@ public sealed class Rig : IDisposable
         Directory.CreateDirectory(bin);
         Calls = Path.Combine(bin, "calls.log");
         var ytDlp = Path.Combine(bin, "yt-dlp");
-        File.WriteAllText(ytDlp, FakeYtDlp.Replace("@CALLS@", Calls));
         var ffmpeg = Path.Combine(bin, "ffmpeg");
-        File.WriteAllText(ffmpeg, FakeFfmpeg);
+        // Kept as they are for a rig that acts as the same server after a restart: a
+        // rewritten yt-dlp is a different yt-dlp, which rightly drops what was learned.
+        if (!File.Exists(ytDlp)) { File.WriteAllText(ytDlp, FakeYtDlp.Replace("@CALLS@", Calls)); }
+        if (!File.Exists(ffmpeg)) { File.WriteAllText(ffmpeg, FakeFfmpeg); }
         foreach (var file in new[] { ytDlp, ffmpeg })
         {
             File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

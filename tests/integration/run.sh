@@ -85,7 +85,7 @@ cfg MaxConcurrentBuilds=4; reset
 echo "== B5 bot check"
 IDS=$(python3 -c 'import json; print(json.dumps({"VideoIds":["bot%08d"%i for i in range(30)]}))')
 post prewarm/videos "$IDS"; sleep 15
-atmost "yt-dlp calls for 30 bot-checked ids" "$(calls bot)" 4
+atmost "yt-dlp calls for 30 bot-checked ids" "$(calls bot)" 8   # three different videos pause it; a few more may be in flight
 check "health says paused" "$(curl -s "$B/Trailers/health?ApiKey=$USR" | jq 'd.get("state")')" paused
 check "health is still 200" "$(code "/Trailers/health?ApiKey=$USR")" 200
 check "cached trailer still plays during the pause" "$(code "/Trailers/normal00001/main.m3u8?ApiKey=$USR")" 200

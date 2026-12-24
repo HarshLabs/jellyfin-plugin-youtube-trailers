@@ -34,8 +34,9 @@ public class HardeningTests
         var browsed = rig.WriteBundle("ccccccccccc", writtenUtc: old);
         File.WriteAllText(Path.Combine(browsed, ".DS_Store"), "left by a file manager"); // still ours
         File.SetLastWriteTimeUtc(Path.Combine(browsed, ".DS_Store"), old);
-        var nested = Path.Combine(rig.CacheRoot, "ddddddddddd"); // an id-like name with our file names, but a subfolder: not ours
+        var nested = Path.Combine(rig.CacheRoot, "ddddddddddd"); // ours, with a folder another program put inside
         Directory.CreateDirectory(Path.Combine(nested, "sub"));
+        File.WriteAllText(Path.Combine(nested, "sub", "theirs"), "x");
         File.WriteAllText(Path.Combine(nested, "main.m3u8"), "x");
         File.SetLastWriteTimeUtc(Path.Combine(nested, "main.m3u8"), old);
 
@@ -45,8 +46,11 @@ public class HardeningTests
         Assert.True(Directory.Exists(looksLikeAnId));
         Assert.False(Directory.Exists(ours));
         Assert.False(Directory.Exists(legacy));
-        Assert.False(Directory.Exists(browsed));
-        Assert.True(Directory.Exists(nested));
+        // Our files go; what someone else put there stays, and so does the folder holding it.
+        Assert.False(File.Exists(Path.Combine(browsed, "main.m3u8")));
+        Assert.True(File.Exists(Path.Combine(browsed, ".DS_Store")));
+        Assert.False(File.Exists(Path.Combine(nested, "main.m3u8")));
+        Assert.True(File.Exists(Path.Combine(nested, "sub", "theirs")));
     }
 
     [Fact] // B1

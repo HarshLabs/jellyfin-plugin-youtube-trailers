@@ -32,7 +32,9 @@ namespace Jellyfin.Plugin.YouTubeTrailers.Services;
 ///    well-known video). If it fails where the installed copy passes, it is refused;
 ///  * the copy it replaces is kept, and put back if the new one then fails the canary while
 ///    the old one still passes. A canary that fails for the network, a bot check or the video
-///    itself proves nothing and changes nothing.
+///    itself proves nothing and changes nothing;
+///  * while lookups are paused for a bot check the canary cannot run, and the update may
+///    be the cure: a release that passes the checksum and starts is then installed untested.
 /// </summary>
 public sealed class YtDlpManager
 {
@@ -64,7 +66,7 @@ public sealed class YtDlpManager
     /// <summary>Release asset name, replaceable in tests (which have no real armv7 or musl machine).</summary>
     internal Func<string> Asset { get; set; } = () => AssetName(
         OperatingSystem.IsWindows(), OperatingSystem.IsMacOS(), RuntimeInformation.OSArchitecture,
-        File.Exists("/lib/ld-musl-x86_64.so.1") || File.Exists("/lib/ld-musl-aarch64.so.1"));
+        IsMusl(RuntimeInformation.RuntimeIdentifier));
 
     // Self-heal: failures that point at a stale yt-dlp (see ReportStaleSignal).
     private readonly object _staleSync = new();
@@ -82,7 +84,14 @@ public sealed class YtDlpManager
     public event Action? Updated;
 
     /// <summary>Whether a .NET runtime identifier names a musl system.</summary>
-    internal static bool IsMusl(string runtimeIdentifier) => false;
+    /// <remarks>
+    /// Microsoft's builds report "linux-musl-x64"; a runtime built by Alpine itself reports
+    /// "alpine.3.x-x64". Read from the runtime the server is running on, not from loader
+    /// files, which a glibc system can also have.
+    /// </remarks>
+    internal static bool IsMusl(string runtimeIdentifier) =>
+        runtimeIdentifier.Contains("musl", StringComparison.OrdinalIgnoreCase)
+        || runtimeIdentifier.StartsWith("alpine", StringComparison.OrdinalIgnoreCase);
 
     public YtDlpManager(IApplicationPaths appPaths, IHttpClientFactory httpClientFactory, ILogger<YtDlpManager> logger, TrailerState state)
     {
@@ -233,13 +242,18 @@ public sealed class YtDlpManager
             }
 
             var replacing = File.Exists(ManagedPath);
-            if (replacing && kind != UpdateKind.Manual && Canary is not null)
+            if (_state.Pause.Paused && replacing && kind != UpdateKind.Manual)
+            {
+                _logger.LogInformation("[YouTubeTrailers] Lookups are paused, so yt-dlp {Tag} is installed without a test lookup", tag);
+            }
+            else if (replacing && kind != UpdateKind.Manual && Canary is not null)
             {
                 var fresh = await RunCanaryAsync(stagedExe, ct).ConfigureAwait(false);
                 if (fresh == CanaryResult.Fail
                     && await RunCanaryAsync(ManagedPath, ct).ConfigureAwait(false) == CanaryResult.Pass)
                 {
                     _state.YtDlp.RejectedVersion = tag;
+                    _state.YtDlp.RejectedUtc = UtcNow();
                     _state.Touch();
                     _logger.LogWarning(
                         "[YouTubeTrailers] yt-dlp {Tag} failed a test lookup that the installed version passes; keeping the installed one", tag);
@@ -467,13 +481,15 @@ public sealed class YtDlpManager
             _logger.LogInformation("[YouTubeTrailers] yt-dlp {Version} is up to date ({Reason})", installed, reason);
             return (false, $"yt-dlp {installed} is up to date.");
         }
-        if (latest == _state.YtDlp.RejectedVersion || latest == _state.YtDlp.RolledBackFrom)
+        // A refusal holds for routine updates and for a week. When builds are failing (self-heal)
+        // the release is tested again: the installed copy may no longer pass either.
+        if ((kind == UpdateKind.Routine && _state.IsRejected(latest, UtcNow())) || latest == _state.YtDlp.RolledBackFrom)
         {
             return (false, $"yt-dlp {latest} failed its test lookup here; staying on {installed} until a newer release.");
         }
         // Releases are named by date. Give a new one two days before taking it unattended;
         // a copy that is failing (self-heal) or missing does not wait.
-        if (kind == UpdateKind.Routine && installed is not null && latest.Length >= 10
+        if (kind == UpdateKind.Routine && !_state.Pause.Paused && installed is not null && latest.Length >= 10
             && DateTime.TryParseExact(latest[..10], "yyyy.MM.dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var released)
             && UtcNow() - released < TimeSpan.FromDays(2))
         {

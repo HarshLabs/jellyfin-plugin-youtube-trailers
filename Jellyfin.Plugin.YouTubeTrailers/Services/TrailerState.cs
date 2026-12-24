@@ -19,8 +19,10 @@ namespace Jellyfin.Plugin.YouTubeTrailers.Services;
 ///  * Gone / Restricted: 1 h, then 6 h, 24 h, 7 days as the same answer repeats. Cleared by a
 ///    yt-dlp update, a settings change or "Retry blocked videos".
 ///  * TooLong / Codec: 24 h. Live: 1 h.
-///  * BotCheck: no per-video block; every lookup pauses for 15 min, then 1 h, then 6 h.
-///    Cached trailers keep playing; a successful build resets the ladder.
+///  * BotCheck: that video is skipped for the configured time, like any failure. Only when
+///    three DIFFERENT videos are challenged within ten minutes with no success in between,
+///    or YouTube plainly answers "rate-limited" / HTTP 429, does every new lookup pause:
+///    15 min, then 1 h, then 6 h. Cached trailers keep playing; a later success resets it.
 ///  * everything else: the configured "remember failures" time (10 min by default), as before.
 /// </summary>
 public sealed class TrailerState
@@ -38,12 +40,17 @@ public sealed class TrailerState
     };
 
     private const int RecentOutcomes = 8;
+    private const int BotChecksToPause = 3;
+    private static readonly TimeSpan BotCheckWindow = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan RejectionLifetime = TimeSpan.FromDays(7);
 
     private readonly ILogger<TrailerState> _logger;
     private readonly string _path;
     private readonly object _sync = new();
     private readonly Timer _saveTimer;
     private readonly Queue<bool> _recent = new();
+    // Videos that met a bot check lately and when; not persisted, a restart starts counting again.
+    private readonly Dictionary<string, DateTime> _botChecks = new(StringComparer.Ordinal);
     private Data _data = new();
 
     public TrailerState(IApplicationPaths appPaths, ILogger<TrailerState> logger)
@@ -66,7 +73,11 @@ public sealed class TrailerState
         }
     }
 
-    /// <summary>Records a failed build and returns how long the video is skipped for.</summary>
+    /// <summary>
+    /// Records a failed build and returns how long the video is skipped for.
+    /// <paramref name="rateLimited"/>: YouTube said outright that this address is rate-limited,
+    /// which pauses new lookups at once; a bot check on single videos has to add up first.
+    /// </summary>
     public Mark RecordFailure(string videoId, FailureClass failureClass, string reason, TimeSpan defaultTtl, bool rateLimited = false)
     {
         lock (_sync)
@@ -79,7 +90,7 @@ public sealed class TrailerState
                 FailureClass.Gone or FailureClass.Restricted => RepeatLadder[Math.Min(strikes, RepeatLadder.Length) - 1],
                 FailureClass.TooLong or FailureClass.Codec => TimeSpan.FromHours(24),
                 FailureClass.Live => TimeSpan.FromHours(1),
-                FailureClass.BotCheck or FailureClass.DiskFull => TimeSpan.Zero,
+                FailureClass.DiskFull => TimeSpan.Zero,
                 _ => defaultTtl,
             };
             var mark = new Mark(failureClass, now, now + ttl, strikes, reason);
@@ -91,8 +102,19 @@ public sealed class TrailerState
             {
                 PushRecent(false);
             }
-            if (failureClass == FailureClass.BotCheck && _data.PauseUntilUtc <= now)
+            var challenged = false;
+            if (failureClass == FailureClass.BotCheck)
             {
+                foreach (var old in _botChecks.Where(kv => now - kv.Value > BotCheckWindow).Select(kv => kv.Key).ToList())
+                {
+                    _botChecks.Remove(old);
+                }
+                _botChecks[videoId] = now;
+                challenged = rateLimited || _botChecks.Count >= BotChecksToPause;
+            }
+            if (challenged && _data.PauseUntilUtc <= now)
+            {
+                _botChecks.Clear();
                 // A day without a challenge starts the ladder again (so does a success, above).
                 var level = now - _data.PauseUntilUtc > TimeSpan.FromHours(24) ? 0 : _data.PauseLevel;
                 _data.PauseLevel = Math.Min(level + 1, PauseLadder.Length);
@@ -113,6 +135,7 @@ public sealed class TrailerState
         {
             _data.Marks.Remove(videoId);
             _data.Completed++;
+            _botChecks.Clear(); // YouTube is answering: earlier challenges were about those videos
             // A build that was already running when the challenge came says nothing about
             // it; only a success after the pause has run out starts the ladder again.
             if (_data.PauseUntilUtc <= UtcNow())
@@ -174,6 +197,7 @@ public sealed class TrailerState
             foreach (var id in ids) { _data.Marks.Remove(id); }
             if (only.Length == 0)
             {
+                _botChecks.Clear();
                 _data.PauseLevel = 0;
                 _data.PauseUntilUtc = DateTime.MinValue;
                 _recent.Clear();
@@ -202,6 +226,43 @@ public sealed class TrailerState
                 return new CounterSnapshot(_data.SinceUtc, _data.Completed, _data.RecoveredByRetry,
                     _data.Failed.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value));
             }
+        }
+    }
+
+    /// <summary>
+    /// Notes which yt-dlp binary is in use (path, size and modification time). When it is a
+    /// different one than last time, whoever replaced it (this plugin, a package manager, the
+    /// admin), every block is dropped: a different yt-dlp can answer differently, and
+    /// "removed" or "restricted" answers would otherwise outlive the build that gave them
+    /// by up to a week. A pause is not ended. Returns how many blocks were dropped.
+    /// </summary>
+    public int NoteYtDlp(string? fingerprint)
+    {
+        lock (_sync)
+        {
+            if (fingerprint is null || fingerprint == _data.YtDlpFingerprint)
+            {
+                return 0;
+            }
+            var first = _data.YtDlpFingerprint is null;
+            _data.YtDlpFingerprint = fingerprint;
+            var now = UtcNow();
+            var dropped = first ? 0 : _data.Marks.Count(kv => kv.Value.UntilUtc > now);
+            if (!first)
+            {
+                _data.Marks.Clear();
+            }
+            Dirty();
+            return dropped;
+        }
+    }
+
+    /// <summary>Whether a release was refused recently enough to still be skipped by routine updates.</summary>
+    public bool IsRejected(string version, DateTime nowUtc)
+    {
+        lock (_sync)
+        {
+            return version == _data.YtDlp.RejectedVersion && nowUtc - _data.YtDlp.RejectedUtc < RejectionLifetime;
         }
     }
 
@@ -250,6 +311,12 @@ public sealed class TrailerState
             if (File.Exists(_path))
             {
                 _data = JsonSerializer.Deserialize<Data>(File.ReadAllText(_path), Json) ?? new Data();
+                // A hand-edited or truncated file can carry nulls where the code expects objects.
+                _data.Marks = _data.Marks is null
+                    ? new Dictionary<string, Mark>(StringComparer.Ordinal)
+                    : new Dictionary<string, Mark>(_data.Marks.Where(kv => kv.Value is not null), StringComparer.Ordinal);
+                _data.Failed ??= [];
+                _data.YtDlp ??= new YtDlpRecord();
             }
         }
         catch (Exception ex)
@@ -279,8 +346,13 @@ public sealed class TrailerState
     /// <summary>What the updater remembers about the managed yt-dlp.</summary>
     public sealed class YtDlpRecord
     {
-        /// <summary>A release that failed the canary while the installed one passed; not offered again.</summary>
+        /// <summary>
+        /// A release that failed the canary while the installed one passed. Routine updates
+        /// skip it for a week; a self-heal (the installed copy is failing) tries it again.
+        /// </summary>
         public string? RejectedVersion { get; set; }
+
+        public DateTime RejectedUtc { get; set; }
 
         /// <summary>The release a roll-back moved away from; not installed again.</summary>
         public string? RolledBackFrom { get; set; }
@@ -299,5 +371,6 @@ public sealed class TrailerState
         public long RecoveredByRetry { get; set; }
         public Dictionary<FailureClass, long> Failed { get; set; } = [];
         public YtDlpRecord YtDlp { get; set; } = new();
+        public string? YtDlpFingerprint { get; set; }
     }
 }

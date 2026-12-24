@@ -172,12 +172,12 @@ public sealed class TrailerResolver
     // ---- Cache management (config page + daily prune task) ----------------
 
     /// <summary>
-    /// Whether a folder is one of this plugin's bundles: named by a video ID, with no
-    /// subfolders, and holding at least one file a build writes. The cache directory is an
-    /// admin-chosen path that may hold other things, so nothing else is ever counted, listed
-    /// or deleted. Every release since 1.0.0.0 used this layout; the sidecar is optional
-    /// (added in 1.2.0). A stray file inside a bundle (.DS_Store, Thumbs.db) does not
-    /// disown it: such a bundle could otherwise never be evicted or rebuilt.
+    /// Whether a folder is one of this plugin's bundles: named by a video ID and holding at
+    /// least one file a build writes. The cache directory is an admin-chosen path that may
+    /// hold other things, so nothing else is ever counted, listed or touched. Every release
+    /// since 1.0.0.0 used this layout; the sidecar is optional (added in 1.2.0). Things other
+    /// programs leave inside a bundle (.DS_Store, Thumbs.db, a Synology @eaDir folder) do
+    /// not disown it, and are never deleted: see <see cref="RemoveBundle"/>.
     /// </summary>
     internal static bool IsOwnBundle(string dir)
     {
@@ -187,14 +187,46 @@ public sealed class TrailerResolver
         }
         try
         {
-            if (Directory.EnumerateDirectories(dir).Any())
-            {
-                return false;
-            }
             return Directory.EnumerateFiles(dir).Any(file => OwnFilePattern.IsMatch(Path.GetFileName(file)));
         }
         catch
         {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes a bundle: the files a build wrote, by name, and then the folder if that left
+    /// it empty. Anything else in there was put by someone else and stays. True when none
+    /// of our files remain.
+    /// </summary>
+    private bool RemoveBundle(string dir)
+    {
+        _verified.TryRemove(Path.GetFileName(dir), out _);
+        try
+        {
+            if (!Directory.Exists(dir))
+            {
+                return true;
+            }
+            var left = false;
+            foreach (var file in Directory.EnumerateFiles(dir).ToList())
+            {
+                var name = Path.GetFileName(file);
+                if (OwnFilePattern.IsMatch(name) || name == AccessMarkerName)
+                {
+                    try { File.Delete(file); } catch { left = true; }
+                }
+            }
+            if (!Directory.EnumerateFileSystemEntries(dir).Any())
+            {
+                Directory.Delete(dir);
+            }
+            return !left;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[YouTubeTrailers] delete failed for {Dir}", dir);
             return false;
         }
     }
@@ -424,12 +456,7 @@ public sealed class TrailerResolver
     public bool IsBuilding(string videoId) =>
         _jobs.TryGetValue(videoId, out var job) && !job.IsFinished;
 
-    private bool TryDeleteDir(string dir)
-    {
-        _verified.TryRemove(Path.GetFileName(dir), out _);
-        try { Directory.Delete(dir, recursive: true); return true; }
-        catch (Exception ex) { _logger.LogDebug(ex, "[YouTubeTrailers] delete failed for {Dir}", dir); return false; }
-    }
+    private bool TryDeleteDir(string dir) => RemoveBundle(dir);
 
     /// <summary>A bundle is fully cached once its playlist carries EXT-X-ENDLIST and every file it names is there.</summary>
     public bool IsComplete(string videoId) => HasEndList(videoId) && IsIntact(videoId);
@@ -601,7 +628,7 @@ public sealed class TrailerResolver
         {
             return new HealthInfo("degraded", "no_ytdlp", null);
         }
-        if (FreeBytes() < HardMinFreeBytes)
+        if (KnownFreeBytes() < ViewerMinFreeBytes)
         {
             return new HealthInfo("degraded", "disk_full", null);
         }
@@ -772,6 +799,8 @@ public sealed class TrailerResolver
             }
             else
             {
+                // A different yt-dlp than last time (updated by anyone) can answer differently.
+                NoteYtDlpInUse();
                 // Blocks and pauses stop NEW work only, and answer at once so the client moves
                 // on to its next candidate. The fallback-edge rebuild bypasses the block its
                 // own triggering failure just wrote.
@@ -817,6 +846,26 @@ public sealed class TrailerResolver
         catch (OperationCanceledException)
         {
             return false;
+        }
+    }
+
+    private void NoteYtDlpInUse()
+    {
+        string? fingerprint = null;
+        try
+        {
+            if (_ytDlp.Resolve() is { } path)
+            {
+                var file = new FileInfo(path);
+                fingerprint = $"{path}|{file.Length}|{file.LastWriteTimeUtc.Ticks}";
+            }
+        }
+        catch { /* unreadable: no opinion */ }
+        var dropped = _state.NoteYtDlp(fingerprint);
+        if (dropped > 0)
+        {
+            _fallbackAttempts.Clear();
+            _logger.LogInformation("[YouTubeTrailers] yt-dlp changed — cleared {Count} failed trailer(s) for retry", dropped);
         }
     }
 
@@ -877,9 +926,12 @@ public sealed class TrailerResolver
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                     resolved = retry;
                 }
-                else if (FailureClassifier.Classify(retry.Stderr, retry.TimedOut) == FailureClass.BotCheck)
+                else if (failure == FailureClass.Extractor
+                    && FailureClassifier.Classify(retry.Stderr, retry.TimedOut) == FailureClass.BotCheck)
                 {
-                    // The retry is what ran into the challenge: that is the answer that matters.
+                    // The retry ran into a challenge. For a video that was "unavailable" the
+                    // first answer stands: a second, unusual request being challenged says
+                    // little about this server.
                     resolved = retry;
                     failure = FailureClass.BotCheck;
                 }
@@ -892,11 +944,13 @@ public sealed class TrailerResolver
                         ? "yt-dlp resolved no stream URLs (video unavailable/geo-blocked, or no format matched the selector)."
                         : $"yt-dlp returned {resolved.Urls.Length} URLs; expected 1 or 2.";
                 FailJob(job, JobPhases.Resolving, reason, resolved.Exit,
-                    ToolRunner.TailLines(resolved.Stderr), resolved.Command, failure);
-                // A stale yt-dlp fails in many shapes, so unrecognised failures and "video
-                // unavailable" count too, as they always did; a region block, a bot check or
-                // a dead network do not. A false alarm costs one version check an hour.
-                if (failure is FailureClass.Extractor or FailureClass.Other or FailureClass.Gone)
+                    ToolRunner.TailLines(resolved.Stderr), resolved.Command, failure,
+                    rateLimited: failure == FailureClass.BotCheck && FailureClassifier.IsRateLimit(resolved.Stderr));
+                // A stale yt-dlp fails in many shapes, so unrecognised failures, "video
+                // unavailable" and bot checks count too, as they always did (an outdated
+                // client is one thing YouTube challenges); a region block or a dead network
+                // do not. A false alarm costs one version check an hour.
+                if (failure is FailureClass.Extractor or FailureClass.Other or FailureClass.Gone or FailureClass.BotCheck)
                 {
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                 }
@@ -959,26 +1013,35 @@ public sealed class TrailerResolver
         return null;
     }
 
-    private const long MinFreeBytes = 500L * 1024 * 1024;
-    private const long HardMinFreeBytes = 100L * 1024 * 1024;
+    // Low on purpose. The cache often shares a volume that other software keeps nearly full
+    // for its own reasons; that must neither stop trailers nor make this plugin throw away
+    // its cache. These only keep a build from running a drive to zero.
+    private const long BackgroundMinFreeBytes = 150L * 1024 * 1024;
+    private const long ViewerMinFreeBytes = 50L * 1024 * 1024;
 
     /// <summary>
-    /// Checks the cache drive before a build. Background work waits for space (it fails with
-    /// a clear reason and is retried later); a trailer someone is opening makes space by
-    /// dropping the least recently used bundles.
+    /// Checks the cache drive before a build. Background work is put off under 150 MB free.
+    /// A trailer someone is opening is built down to 50 MB; below that, the least recently
+    /// used bundles are dropped until a trailer's worth of room exists, and no more. A drive
+    /// that reports nothing, or zero (some network and overlay file systems do), is unknown,
+    /// not full.
     /// </summary>
     private bool MakeRoom(TrailerJob job)
     {
-        var free = FreeBytes();
-        if (free is null || free >= MinFreeBytes)
+        var free = KnownFreeBytes();
+        if (free is null || free >= BackgroundMinFreeBytes)
         {
             return true;
         }
         if (job.Ticket.Playback)
         {
-            Evict((2 * MinFreeBytes) - free.Value, job.VideoId);
-            free = FreeBytes();
-            if (free is null || free >= HardMinFreeBytes)
+            if (free >= ViewerMinFreeBytes)
+            {
+                return true;
+            }
+            Evict(BackgroundMinFreeBytes - free.Value, job.VideoId);
+            free = KnownFreeBytes();
+            if (free is null || free >= ViewerMinFreeBytes)
             {
                 return true;
             }
@@ -988,6 +1051,8 @@ public sealed class TrailerResolver
             null, string.Empty, string.Empty, FailureClass.DiskFull);
         return false;
     }
+
+    private long? KnownFreeBytes() => FreeBytes() is > 0 and var free ? free : null;
 
     /// <summary>Stands in for the drive query in tests.</summary>
     internal Func<long?>? FreeBytesProbe { get; set; }
@@ -1358,9 +1423,10 @@ public sealed class TrailerResolver
                 null, string.Empty, string.Empty, FailureClass.Other);
             return false;
         }
-        _verified.TryRemove(videoId, out _);
-        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
+        // Our files only: another program's folder inside the bundle stays where it is.
+        RemoveBundle(dir);
         Directory.CreateDirectory(dir);
+
         WriteSidecar(dir, new BundleSidecar(videoId, job.Title, job.DurationSeconds, DateTime.UtcNow, job.Label, job.Source, job.Rescued));
 
         var psi = new ProcessStartInfo
@@ -1495,6 +1561,8 @@ public sealed class TrailerResolver
         // data — an unread pipe would eventually block ffmpeg.
         process.OutputDataReceived += (_, e) => ApplyProgressLine(job, e.Data);
         job.Process = process;
+        // Canceled, or the server is stopping, while this build waited or resolved: no ffmpeg.
+        job.Cts.Token.ThrowIfCancellationRequested();
         // Before the start: the first progress line can arrive at once, and it re-arms a timer.
         ArmWatchdogs(job, process);
 
@@ -1840,7 +1908,8 @@ public sealed class TrailerResolver
     // ---- Terminal-state helpers ------------------------------------------
 
     private void FailJob(
-        TrailerJob job, string phase, string reason, int? exitCode, string stderrTail, string command, FailureClass failureClass)
+        TrailerJob job, string phase, string reason, int? exitCode, string stderrTail, string command, FailureClass failureClass,
+        bool rateLimited = false)
     {
         job.Failed = true;
         job.Phase = JobPhases.Failed;
@@ -1849,7 +1918,7 @@ public sealed class TrailerResolver
         var elapsedMs = (long)(job.EndedUtc.Value - job.StartedUtc).TotalMilliseconds;
 
         _recentEnds[job.VideoId] = job.EndedUtc.Value;
-        _state.RecordFailure(job.VideoId, failureClass, reason, FailureTtl);
+        _state.RecordFailure(job.VideoId, failureClass, reason, FailureTtl, rateLimited);
         _diagnostics.RecordFailure(new TrailerFailure(
             job.VideoId, job.Label, phase, job.EndedUtc.Value, exitCode, reason, stderrTail, command, elapsedMs,
             failureClass.ToString()));

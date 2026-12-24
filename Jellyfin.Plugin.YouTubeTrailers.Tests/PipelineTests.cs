@@ -120,9 +120,12 @@ public class PipelineTests
         Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None));
         Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("okay0000001")));
 
-        Assert.False(await rig.Resolver.StartIfNeededAsync("bot00000001", None));
+        for (var i = 1; i <= 3; i++) // three different videos challenged in a row
+        {
+            Assert.False(await rig.Resolver.StartIfNeededAsync($"bot0000000{i}", None));
+        }
         var calls = rig.ResolveCalls;
-        for (var i = 2; i < 30; i++)
+        for (var i = 4; i < 30; i++)
         {
             Assert.False(await rig.Resolver.StartIfNeededAsync($"bot000000{i:00}", None));
         }
@@ -130,7 +133,7 @@ public class PipelineTests
         Assert.Equal(calls, rig.ResolveCalls); // not one more request to YouTube
         Assert.NotNull(rig.Resolver.PausedUntilUtc);
         Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None));
-        Assert.Empty(rig.Resolver.NegativeCache()); // no video is blamed for the server being challenged
+        Assert.Equal(3, rig.Resolver.NegativeCache().Count); // only the videos that were actually looked up
 
         rig.Resolver.ClearNegativeCache(); // "Retry blocked videos" ends the pause
         Assert.Null(rig.Resolver.PausedUntilUtc);
@@ -244,6 +247,9 @@ public class PipelineTests
     [Fact] // B6: after a crash, the next start stops what was left running and clears unfinished bundles
     public async Task A_build_left_running_by_a_dead_server_is_stopped_at_the_next_start()
     {
+        // Linux only: the orphan is a shell script named "ffmpeg", and only Linux reports a
+        // script's own name as the process name (macOS says "sh"), which is what the reaper checks.
+        if (!OperatingSystem.IsLinux()) { return; }
         using var rig = new Rig();
         if (!rig.UseFakeTools()) { return; }
         var dir = Path.Combine(rig.CacheRoot, "aaaaaaaaaaa");

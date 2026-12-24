@@ -207,7 +207,7 @@ public class YtDlpUpdateTests
     }
 
     [Fact]
-    public async Task Nothing_calls_youtube_for_a_canary_while_a_bot_check_pause_is_on()
+    public async Task Nothing_calls_youtube_for_a_canary_while_lookups_are_paused()
     {
         if (OperatingSystem.IsWindows()) { return; }
         var (rig, gitHub, _) = Setup("2026-12-20");
@@ -216,9 +216,10 @@ public class YtDlpUpdateTests
         gitHub.Latest = "2026.12.09";
         var canaries = 0;
         rig.YtDlp.Canary = (_, _) => { canaries++; return Task.FromResult(Canary.Pass); };
-        rig.State.RecordFailure("bot00000001", FailureClass.BotCheck, "bot", TimeSpan.FromMinutes(10));
+        rig.State.RecordFailure("r4290000001", FailureClass.BotCheck, "429", TimeSpan.FromMinutes(10), rateLimited: true);
 
-        Assert.False((await rig.YtDlp.UpdateIfOutdatedAsync("scheduled task", None)).Updated);
+        // The update is not held back (it may be the cure); it is installed without the lookup.
+        Assert.True((await rig.YtDlp.UpdateIfOutdatedAsync("scheduled task", None)).Updated);
         Assert.Equal(0, canaries);
     }
 
