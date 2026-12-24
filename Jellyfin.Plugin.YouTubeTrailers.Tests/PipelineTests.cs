@@ -173,9 +173,17 @@ public class PipelineTests
         Assert.Equal(2, rig.ResolveCalls);
         Assert.Equal(1, rig.State.Counters.RecoveredByRetry);
 
+        // The other client may only offer a low resolution, so such a bundle is not kept past
+        // the next yt-dlp update; ordinary bundles are.
+        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None));
+        Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("extr0000001") && rig.Resolver.IsComplete("okay0000001")));
+        Assert.Equal(1, rig.Resolver.DropRescuedBundles());
+        Assert.False(rig.Resolver.IsComplete("extr0000001"));
+        Assert.True(rig.Resolver.IsComplete("okay0000001"));
+
         rig.Config.YtDlpArguments = "--extractor-args youtube:player_client=tv"; // the admin's own choice is not overridden
         Assert.False(await rig.Resolver.StartIfNeededAsync("extr0000002", None));
-        Assert.Equal(3, rig.ResolveCalls);
+        Assert.Equal(4, rig.ResolveCalls); // one lookup, no retry
     }
 
     [Fact] // "Video unavailable" can be a retired client, not a dead video: it gets the retry too

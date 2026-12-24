@@ -109,6 +109,7 @@ public sealed class TrailerResolver
             // Every block, but not a pause: a new yt-dlp does not end a bot check.
             var cleared = _state.ClearBlocks(Enum.GetValues<FailureClass>());
             _fallbackAttempts.Clear();
+            DropRescuedBundles();
             if (cleared > 0)
             {
                 _logger.LogInformation("[YouTubeTrailers] yt-dlp updated — cleared {Count} failed trailer(s) for retry", cleared);
@@ -501,6 +502,32 @@ public sealed class TrailerResolver
         }
     }
 
+    /// <summary>
+    /// Drops the bundles that were only built thanks to the retry as another YouTube client.
+    /// That client can offer far less than the usual one (360p in testing), which is right
+    /// while the usual path is broken and wrong to keep for a month afterwards. Called when
+    /// yt-dlp is updated, the event that normally ends such a break; they are rebuilt at
+    /// full quality the next time they are asked for.
+    /// </summary>
+    internal int DropRescuedBundles()
+    {
+        var dropped = 0;
+        foreach (var dir in OwnBundleDirs().ToList())
+        {
+            var id = Path.GetFileName(dir);
+            if (ReadSidecar(dir)?.Rescued == true && !IsBuilding(id) && !ServedWithin(id, TimeSpan.FromMinutes(10))
+                && TryDeleteDir(dir))
+            {
+                dropped++;
+            }
+        }
+        if (dropped > 0)
+        {
+            _logger.LogInformation("[YouTubeTrailers] Dropped {Count} trailer(s) built at reduced quality during a YouTube-side break; they rebuild on their next request", dropped);
+        }
+        return dropped;
+    }
+
     /// <summary>A file of a finished bundle was asked for and is not there: check the bundle again on its next request.</summary>
     public void ReportMissing(string videoId) => _verified.TryRemove(videoId, out _);
 
@@ -845,6 +872,7 @@ public sealed class TrailerResolver
                     _logger.LogInformation("[YouTubeTrailers] {VideoId}: resolved with the alternate YouTube client after: {Error}",
                         videoId, ToolRunner.TailLines(resolved.Stderr, 1));
                     _state.RecordRetryRecovery();
+                    job.Rescued = true;
                     // Still a sign that the default path is broken.
                     _ytDlp.ReportStaleSignal("yt-dlp resolve failures");
                     resolved = retry;
@@ -1326,7 +1354,7 @@ public sealed class TrailerResolver
         _verified.TryRemove(videoId, out _);
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
         Directory.CreateDirectory(dir);
-        WriteSidecar(dir, new BundleSidecar(videoId, job.Title, job.DurationSeconds, DateTime.UtcNow, job.Label, job.Source));
+        WriteSidecar(dir, new BundleSidecar(videoId, job.Title, job.DurationSeconds, DateTime.UtcNow, job.Label, job.Source, job.Rescued));
 
         var psi = new ProcessStartInfo
         {
@@ -2167,6 +2195,9 @@ public sealed class TrailerResolver
         public volatile bool Canceled;
         public volatile StopReason Stopped;
 
+        /// <summary>Resolved by the retry as another YouTube client, which may only offer a low resolution.</summary>
+        public bool Rescued { get; set; }
+
         internal BuildSlots.Ticket Ticket { get; }
 
         /// <summary>Completes when ffmpeg has started (true) or the build ended before that (false).</summary>
@@ -2247,4 +2278,5 @@ public sealed record NegativeCacheEntry(string VideoId, DateTime FailedUtc, Date
 
 /// <summary>On-disk metadata written next to a bundle so titles survive a restart.</summary>
 public sealed record BundleSidecar(
-    string VideoId, string? Title, double? DurationSeconds, DateTime BuiltUtc, string? Label, string? Source);
+    string VideoId, string? Title, double? DurationSeconds, DateTime BuiltUtc, string? Label, string? Source,
+    bool Rescued = false);
