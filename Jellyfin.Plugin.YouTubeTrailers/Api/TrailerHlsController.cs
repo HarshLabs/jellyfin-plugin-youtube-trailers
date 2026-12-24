@@ -133,6 +133,7 @@ public sealed class TrailerHlsController : ControllerBase
         var playlist = await System.IO.File.ReadAllTextAsync(_resolver.PlaylistPath(videoId), cancellationToken)
             .ConfigureAwait(false);
         playlist = TrailerResolver.FinalizePlaylistType(playlist);
+        playlist = TrailerResolver.StableTargetDuration(playlist);
         playlist = TrailerResolver.PinStartToBeginning(playlist);
         playlist = TrailerResolver.InjectAuth(playlist, ExtractToken(Request));
 
