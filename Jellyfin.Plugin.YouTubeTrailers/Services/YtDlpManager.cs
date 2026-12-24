@@ -526,31 +526,41 @@ public sealed class YtDlpManager
     /// <summary>Runs the binary with <c>--version</c>; returns the version string or null if it won't run.</summary>
     private static async Task<string?> RunVersionAsync(string path, CancellationToken ct)
     {
-        try
+        // A file that was just written can refuse to start for a moment ("text file busy")
+        // when another thread is launching a process at that instant: the child briefly
+        // holds every open file. Three tries, a third of a second apart, before believing it.
+        for (var attempt = 1; ; attempt++)
         {
-            var psi = new ProcessStartInfo
+            try
             {
-                FileName = path,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            psi.ArgumentList.Add("--version");
-            using var process = Process.Start(psi);
-            if (process is null)
+                var psi = new ProcessStartInfo
+                {
+                    FileName = path,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                psi.ArgumentList.Add("--version");
+                using var process = Process.Start(psi);
+                if (process is null)
+                {
+                    return null;
+                }
+                var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                var output = (await stdoutTask.ConfigureAwait(false)).Trim();
+                return process.ExitCode == 0 && output.Length > 0 ? output : null;
+            }
+            catch (System.ComponentModel.Win32Exception) when (attempt < 3)
+            {
+                await Task.Delay(350, ct).ConfigureAwait(false);
+            }
+            catch
             {
                 return null;
             }
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            var output = (await stdoutTask.ConfigureAwait(false)).Trim();
-            return process.ExitCode == 0 && output.Length > 0 ? output : null;
-        }
-        catch
-        {
-            return null;
         }
     }
 
