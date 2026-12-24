@@ -53,12 +53,6 @@ check "ten-hour video refused" "$(code "/Trailers/long0000001/main.m3u8?ApiKey=$
 check "live stream refused" "$(code "/Trailers/live0000001/main.m3u8?ApiKey=$USR" "" 25)" 404
 post jobs/cancel-all
 
-echo "== B8 target duration while building"
-code "/Trailers/gopvar00001/main.m3u8?ApiKey=$USR" >/dev/null
-T=""; for i in $(seq 1 12); do T="$T $(curl -s -m 5 "$B/Trailers/gopvar00001/main.m3u8?ApiKey=$USR" | grep TARGETDURATION | cut -d: -f2)"; sleep 2; done
-check "one target duration across 12 reloads" "$(echo $T | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')" 1
-post jobs/cancel-all; sleep 2
-
 echo "== B4 resolves are bounded (25 prewarms from a non-admin)"
 for i in $(seq 10 34); do curl -s -o /dev/null -X POST "$B/Trailers/sleep0000$i/prewarm?ApiKey=$USR" & done; wait; sleep 4
 atmost "yt-dlp processes at once" "$(procs "$YT")" 6

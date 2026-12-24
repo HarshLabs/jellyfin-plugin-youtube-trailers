@@ -1219,21 +1219,6 @@ public sealed class TrailerResolver
     }
 
     /// <summary>
-    /// Serves one target duration for the whole life of a bundle. ffmpeg raises
-    /// EXT-X-TARGETDURATION every time a longer segment turns up (stream copy cuts at the
-    /// source's keyframes, whatever -hls_time says), so a player reloading a still-building
-    /// playlist saw the value change under it; RFC 8216 §6.2.1 only lets a server append to
-    /// a playlist. A constant at least as large as any segment is legal, so the tag is
-    /// raised to <paramref name="floor"/> seconds (YouTube's keyframe spacing stays under
-    /// that) and left alone in the rare case a segment is longer.
-    /// </summary>
-    public static string StableTargetDuration(string playlist, int floor = 10) =>
-        Regex.Replace(playlist, @"(?m)^#EXT-X-TARGETDURATION:(\d+)(\r?)$", m =>
-            "#EXT-X-TARGETDURATION:"
-            + Math.Max(int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), floor).ToString(CultureInfo.InvariantCulture)
-            + m.Groups[2].Value);
-
-    /// <summary>
     /// Once the bundle is finished (ENDLIST present), marks the playlist VOD
     /// instead of EVENT so AVKit renders a normal seek bar rather than the
     /// live-stream UI (red "LIVE" badge + wall-clock). No-op while still live.

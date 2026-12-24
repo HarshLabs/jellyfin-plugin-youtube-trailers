@@ -100,17 +100,6 @@ public class HardeningTests
         Assert.Contains("10.0.0.1:3128", shown);
     }
 
-    [Fact] // B8
-    public void The_target_duration_served_does_not_change_while_a_trailer_builds()
-    {
-        static string Playlist(int target) => $"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXTINF:2.0,\nseg0.m4s\n";
-
-        var served = new[] { 2, 3, 6, 8 }.Select(t => TrailerResolver.StableTargetDuration(Playlist(t))).ToList();
-
-        Assert.All(served, p => Assert.Contains("#EXT-X-TARGETDURATION:10\n", p));
-        Assert.Contains("#EXT-X-TARGETDURATION:12\n", TrailerResolver.StableTargetDuration(Playlist(12))); // never below a real segment
-    }
-
     [Fact] // B23
     public void A_newly_added_series_is_queued()
     {
