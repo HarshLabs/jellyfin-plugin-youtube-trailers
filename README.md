@@ -36,7 +36,14 @@ The plugin exposes a small set of endpoints under `/Trailers/`:
 - `GET /Trailers/health` — capability probe for clients.
 
 Bundles are cached on disk and self-heal: a pruned/cleared bundle is simply
-rebuilt on the next request.
+rebuilt on the next request, and a finished bundle with files missing is noticed
+and rebuilt too.
+
+`GET /Trailers/health` always answers 200 while the plugin is enabled. Its JSON
+carries `state`: `ready`, `paused` (YouTube is challenging or rate-limiting this
+server; trailers that are not cached answer 404 at once until `retryAfter`, so
+clients fall back immediately) or `degraded` (`reason`: `no_ytdlp`, `disk_full`,
+`builds_failing`). A trailer the plugin can't deliver is always a plain 404.
 
 Admin-only endpoints under `/Trailers/admin/` back the dashboard page (live
 jobs, cache browser, library coverage, failure log, diagnose).
@@ -63,14 +70,42 @@ Automatic caching can be **scoped to chosen libraries**, so a Home Videos or
 Music Videos library doesn't burn build slots on links nobody will play.
 
 Both paths feed one background queue that respects **max concurrent builds**, so
-a first-time sweep of a large library can't swamp the server.
+a first-time sweep of a large library can't swamp the server. A build slot covers
+the yt-dlp lookup as well as the ffmpeg remux. Someone opening a trailer never
+waits behind background work: viewers have their own lane, and a queued trailer a
+viewer asks for moves to the front. Automatic caching stops when the cache is
+within a tenth of its size limit, and the limit is enforced as the cache grows
+(least recently used first), not only by the nightly prune.
+
+## Limits and self-protection
+
+- **Only its own files.** Prune, clear and the statistics only touch folders the
+  plugin created (named by a video ID, holding nothing but bundle files). A custom
+  cache directory that holds other things is safe.
+- **Builds are supervised.** A build is stopped when no first segment appears in
+  time, when its source goes quiet for 30 seconds (never for being slow), or
+  after a far ceiling. Builds stop with the server; anything a crash leaves behind
+  is stopped and cleared at the next start.
+- **Not everything is a trailer.** Live streams, videos longer than **Maximum
+  trailer length** (30 minutes by default) and videos YouTube only offers in
+  codecs Apple players can't take from a stream copy are refused with a reason.
+- **Failures are remembered by kind**, across restarts: a removed or private
+  video is retried after 1 hour, then 6, 24 hours and 7 days; a region- or
+  age-restricted one likewise until the proxy or cookie settings change; anything
+  else after the configured few minutes. A YouTube-side break gets one retry as a
+  different YouTube client first.
+- **A bot check pauses everything new**, for 15 minutes, then 1 hour, then 6, so
+  the server stops knocking on a door that is closed. Cached trailers keep
+  playing; *Retry blocked videos* ends the pause.
+- **One user can't swamp it.** A user who starts builds faster than anyone
+  browsing could keeps being served, only without priority.
 
 ## Monitoring and troubleshooting
 
 The dashboard page shows what's happening and, when a trailer won't download,
 why:
 
-- **Active jobs** — every build live, from `resolving` → `queued` → `building`,
+- **Active jobs** — every build live, from `queued` → `resolving` → `building`,
   with elapsed time, a real progress percentage and encode speed (parsed from
   ffmpeg's progress stream), bytes and segments written, and per-job **Cancel**.
   A speed well under 1x on a stream copy means googlevideo is throttling the
@@ -132,16 +167,27 @@ break older yt-dlp builds, the plugin also keeps it current on its own: it
 checks for a newer release at server start and daily at 2 AM (the **Update
 yt-dlp** scheduled task), and updates immediately when several builds fail in
 a row the way a stale yt-dlp does (HTTP 403 from YouTube or resolve errors) —
-at most once an hour, and only when a newer release exists. A download is
-validated before it replaces the working copy. The config page shows the
+at most once an hour, and only when a newer release exists.
+
+A program fetched from the internet and run unattended is replaced with care:
+the download must match the SHA-256 its release publishes; a routine update waits
+until a release is two days old; and before it replaces a working copy it must
+pass a test lookup of one well-known video. A release that fails where the
+installed copy passes is refused. The replaced copy is kept, and put back if the
+new one then fails the test and the old one still passes. A test that fails
+because of the network or a bot check proves nothing and changes nothing. The config page shows the
 detected version and has a **Download / update yt-dlp now** button. To use a system-managed
 yt-dlp instead (e.g. installed via your package manager), set its absolute path
 in **yt-dlp path** and it takes precedence over the managed copy. Auto-management
 can be turned off with the **Manage yt-dlp automatically** toggle.
 
-> Note: the managed Linux binary targets glibc (works on the common
-> Debian/Ubuntu-based Jellyfin Docker images). On musl systems (Alpine), install
-> yt-dlp via the package manager and set the path instead.
+> Note: glibc and musl (Alpine) Linux on x64 and arm64, and 32-bit ARM, each get
+> the yt-dlp build made for them.
+
+**JavaScript runtime.** yt-dlp works for YouTube without one today, in a limited
+mode it calls deprecated. If `deno` or Node.js 22+ is installed where Jellyfin
+runs (inside the container, for Docker), it is used; the plugin page says which
+was found. The plugin does not download a runtime itself.
 
 ## Configuration
 
@@ -169,9 +215,15 @@ Dashboard → Plugins → **YouTube Trailers**:
 > **Build speed limit** is applied to ffmpeg, not yt-dlp, because ffmpeg is what
 > actually downloads the video here — yt-dlp only resolves the URL, so its own
 > `--limit-rate` would do nothing.
-- **Cache & diagnostics** — **max age (days)** / **max size (GB)** for the daily
-  prune task, how long failures are remembered, the **no-segment timeout** that
-  kills a build stuck on a dead CDN edge, and **verbose logging**.
+- **Cache & diagnostics** — **max age (days)** / **max size (GB)**, how long
+  ordinary failures are remembered, the **no-segment timeout** and the **stall
+  timeout** that stop a build stuck on a dead CDN edge, the **maximum trailer
+  length**, and **verbose logging**. The page also shows how many builds
+  succeeded and failed, by kind, since the counters began.
+
+> A SOCKS proxy is used by yt-dlp but not by ffmpeg, which only speaks HTTP
+> proxies: the video itself is then downloaded without the proxy. Use an HTTP
+> proxy to cover both. The plugin page says so when it applies.
 
 Builds reconnect automatically on transient network errors, so a server with an
 imperfect path to Google's CDN retries rather than failing the whole trailer.

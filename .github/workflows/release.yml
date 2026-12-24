@@ -19,22 +19,27 @@ jobs:
       contents: write   # required to push the manifest.json update back to main
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - name: Setup .NET 9
-        uses: actions/setup-dotnet@v4
+      - name: Setup .NET (9 for Jellyfin 10.11, 10 for Jellyfin 12)
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
-          dotnet-version: '9.0.x'
+          dotnet-version: |
+            9.0.x
+            10.0.x
+
+      - name: Test (both targets)
+        run: dotnet test Jellyfin.Plugin.YouTubeTrailers.Tests --nologo
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
       - name: Install jprm
-        run: pip install --upgrade jprm
+        run: pip install jprm==1.1.0
 
       - name: Fetch annotated tag objects
         # actions/checkout@v4 with fetch-depth: 0 grabs commits but does
@@ -78,6 +83,13 @@ jobs:
           else
             VERSION="${{ github.event.inputs.version }}"
             CHANGELOG="Dry-run build"
+          fi
+          # /Trailers/health reports the assembly version and clients negotiate on it, so a
+          # tag that disagrees with the project file would ship a build that misreports itself.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] && ! grep -q "<AssemblyVersion>$VERSION</AssemblyVersion>" \
+              Jellyfin.Plugin.YouTubeTrailers/Jellyfin.Plugin.YouTubeTrailers.csproj; then
+            echo "::error::Tag v$VERSION does not match AssemblyVersion in the project file. Bump the csproj, build.yaml and build.sh first."
+            exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           # Multiline output via heredoc delimiter so newlines survive.
@@ -126,11 +138,6 @@ jobs:
         env:
           CHANGELOG: ${{ steps.version.outputs.changelog }}
 
-      - name: Setup .NET 10 (for the Jellyfin 12 build)
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
       - name: Build plugin zips (one per Jellyfin ABI)
         id: build
         run: |
@@ -178,6 +185,19 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           ls -la dist/
 
+      # The release (and its zips) first, the manifest last: servers read the manifest and
+      # download what it names, so it must never point at files that are not there yet, or
+      # never will be because a later step failed.
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            ${{ steps.build.outputs.zip_jf1011 }}
+            ${{ steps.build.outputs.zip_jf12 }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
       - name: Update manifest.json on main
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -212,13 +232,3 @@ jobs:
             git commit -m "Publish ${{ github.ref_name }} to manifest"
             git push origin main
           fi
-
-      - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            ${{ steps.build.outputs.zip_jf1011 }}
-            ${{ steps.build.outputs.zip_jf12 }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
