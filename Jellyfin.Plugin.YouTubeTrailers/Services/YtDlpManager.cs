@@ -242,6 +242,10 @@ public sealed class YtDlpManager
                         "[YouTubeTrailers] yt-dlp {Tag} failed a test lookup that the installed version passes; keeping the installed one", tag);
                     return (false, $"yt-dlp {tag} failed a test lookup that the installed version passes; keeping the installed one.");
                 }
+                if (fresh == CanaryResult.Pass)
+                {
+                    _logger.LogInformation("[YouTubeTrailers] yt-dlp {Tag} passed its test lookup", tag);
+                }
                 if (fresh == CanaryResult.Inconclusive && kind == UpdateKind.Routine)
                 {
                     _logger.LogInformation("[YouTubeTrailers] Couldn't test yt-dlp {Tag} against YouTube right now; will try again later", tag);
