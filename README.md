@@ -185,9 +185,11 @@ can be turned off with the **Manage yt-dlp automatically** toggle.
 > the yt-dlp build made for them.
 
 **JavaScript runtime.** yt-dlp works for YouTube without one today, in a limited
-mode it calls deprecated. If `deno` or Node.js 22+ is installed where Jellyfin
-runs (inside the container, for Docker), it is used; the plugin page says which
-was found. The plugin does not download a runtime itself.
+mode it calls deprecated. If `deno` is installed where Jellyfin runs (inside the
+container, for Docker), yt-dlp uses it by itself. Node.js 22+ is used for the
+retry after a lookup fails the way a YouTube change does; with it, a lookup took
+about twice as long in testing, so it is not used for every one. The plugin page
+says which was found. The plugin does not download a runtime itself.
 
 ## Configuration
 

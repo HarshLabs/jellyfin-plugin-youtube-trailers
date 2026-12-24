@@ -82,8 +82,9 @@ public sealed class ToolRunner
     ///
     /// yt-dlp needs one for YouTube's full set of clients; without it it falls back to a
     /// limited mode it calls deprecated. It uses deno by itself when deno is on the PATH.
-    /// Node.js (22 or newer) must be named with --js-runtimes, which <see cref="YtDlpPsiFor"/>
-    /// does when only node is found. The plugin never downloads a runtime.
+    /// Node.js (22 or newer) must be named with --js-runtimes, which the retry after an
+    /// extractor-class failure does when only node is found (see <see cref="ResolveVideoAsync"/>).
+    /// The plugin never downloads a runtime.
     /// </summary>
     public JsRuntime DetectedJsRuntime()
     {
@@ -160,7 +161,7 @@ public sealed class ToolRunner
         notes.Add(js.Name switch
         {
             "deno" => $"JavaScript runtime for yt-dlp: {js.Version}.",
-            "node" => $"JavaScript runtime for yt-dlp: Node.js {js.Version}.",
+            "node" => $"JavaScript runtime found: Node.js {js.Version}. It is used when a lookup fails the way a YouTube change does and is tried again; using it for every lookup would make every new trailer slower to start. yt-dlp uses deno by itself if you install that instead.",
             _ => "No JavaScript runtime (deno, or Node.js 22+) was found on this server. yt-dlp works without one today, in a limited mode it calls deprecated; installing deno where Jellyfin runs (inside the container, for Docker) keeps trailers working if YouTube drops that mode.",
         });
         foreach (var file in YtDlpConfigFilesInUse())
@@ -253,14 +254,6 @@ public sealed class ToolRunner
         {
             psi.ArgumentList.Add("--cookies-from-browser");
             psi.ArgumentList.Add(cfg.CookiesFromBrowser);
-        }
-        // Only node needs naming: yt-dlp finds deno by itself. Left alone when the admin
-        // set the runtimes in the extra arguments.
-        if (DetectedJsRuntime().Name == "node"
-            && cfg?.YtDlpArguments?.Contains("js-runtimes", StringComparison.OrdinalIgnoreCase) != true)
-        {
-            psi.ArgumentList.Add("--js-runtimes");
-            psi.ArgumentList.Add("node");
         }
         // Admin free-form args go last so they can override anything above.
         foreach (var arg in SplitArgs(cfg?.YtDlpArguments))
@@ -476,6 +469,16 @@ public sealed class ToolRunner
         {
             args.Add("--extractor-args");
             args.Add(AlternateClientArg);
+            // yt-dlp finds deno by itself; Node.js has to be named. Only here, on the retry:
+            // measured on a 4-core server, a lookup with Node.js took 12.4 s against 6.0 to
+            // 6.8 s without (yt-dlp then asks two YouTube clients and solves their JavaScript
+            // challenges), so naming it on every lookup would make every cold trailer slower.
+            if (DetectedJsRuntime().Name == "node"
+                && cfg?.YtDlpArguments?.Contains("js-runtimes", StringComparison.OrdinalIgnoreCase) != true)
+            {
+                args.Add("--js-runtimes");
+                args.Add("node");
+            }
         }
         args.Add($"https://www.youtube.com/watch?v={videoId}");
         var psi = YtDlpPsi(args.ToArray());
