@@ -33,9 +33,10 @@ public sealed class TrailerResolver
     // is both correctness and the injection guard for the shell-out below.
     // \z, not $: $ also matches before a trailing newline.
     private static readonly Regex VideoIdPattern = new(@"^[A-Za-z0-9_-]{11}\z", RegexOptions.Compiled);
-    // Everything a build writes into its folder (ffmpeg's temp_file flag adds ".tmp" while writing).
+    // What a build writes into its folder that a playlist can name, or that marks the folder
+    // as ours (ffmpeg's temp_file flag adds ".tmp" while writing).
     private static readonly Regex OwnFilePattern = new(
-        @"^(main\.m3u8|init\.mp4|seg\d+\.m4s|bundle\.json|accessed|build\.pid)(\.tmp)?\z", RegexOptions.Compiled);
+        @"^(main\.m3u8|init\.mp4|seg\d+\.m4s|bundle\.json|build\.pid)(\.tmp)?\z", RegexOptions.Compiled);
     private const string InitName = "init.mp4";
     private const string PlaylistName = "main.m3u8";
     private const string SidecarName = "bundle.json";
@@ -170,10 +171,12 @@ public sealed class TrailerResolver
     // ---- Cache management (config page + daily prune task) ----------------
 
     /// <summary>
-    /// Whether a folder is one of this plugin's bundles: named by a video ID and holding
-    /// nothing but the files a build writes. The cache directory is an admin-chosen path
-    /// that may hold other things, so nothing else is ever counted, listed or deleted.
-    /// Every release since 1.0.0.0 used this layout; the sidecar is optional (added in 1.2.0).
+    /// Whether a folder is one of this plugin's bundles: named by a video ID, with no
+    /// subfolders, and holding at least one file a build writes. The cache directory is an
+    /// admin-chosen path that may hold other things, so nothing else is ever counted, listed
+    /// or deleted. Every release since 1.0.0.0 used this layout; the sidecar is optional
+    /// (added in 1.2.0). A stray file inside a bundle (.DS_Store, Thumbs.db) does not
+    /// disown it: such a bundle could otherwise never be evicted or rebuilt.
     /// </summary>
     internal static bool IsOwnBundle(string dir)
     {
@@ -187,16 +190,7 @@ public sealed class TrailerResolver
             {
                 return false;
             }
-            var any = false;
-            foreach (var file in Directory.EnumerateFiles(dir))
-            {
-                if (!OwnFilePattern.IsMatch(Path.GetFileName(file)))
-                {
-                    return false;
-                }
-                any = true;
-            }
-            return any;
+            return Directory.EnumerateFiles(dir).Any(file => OwnFilePattern.IsMatch(Path.GetFileName(file)));
         }
         catch
         {
@@ -1312,7 +1306,8 @@ public sealed class TrailerResolver
         var dir = BundleDir(videoId);
         // Wipe any stale/partial bundle from a previous crashed run, start clean. Never a
         // folder that merely shares the name: the cache directory may hold other things.
-        if (Directory.Exists(dir) && !IsOwnBundle(dir) && Directory.EnumerateFileSystemEntries(dir).Any())
+        if (Directory.Exists(dir) && !IsOwnBundle(dir)
+            && Directory.EnumerateFileSystemEntries(dir).Any(e => Path.GetFileName(e) != AccessMarkerName))
         {
             FailJob(job, JobPhases.Building,
                 $"The cache directory already has a folder named {videoId} that this plugin did not create; leaving it alone.",

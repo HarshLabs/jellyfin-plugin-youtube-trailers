@@ -31,6 +31,13 @@ public class HardeningTests
         var looksLikeAnId = Foreign(rig, "backups2025", old); // 11 characters, but not our files
         var ours = rig.WriteBundle("aaaaaaaaaaa", writtenUtc: old);
         var legacy = rig.WriteBundle("bbbbbbbbbbb", writtenUtc: old, sidecar: false); // before 1.2.0: no bundle.json
+        var browsed = rig.WriteBundle("ccccccccccc", writtenUtc: old);
+        File.WriteAllText(Path.Combine(browsed, ".DS_Store"), "left by a file manager"); // still ours
+        File.SetLastWriteTimeUtc(Path.Combine(browsed, ".DS_Store"), old);
+        var nested = Path.Combine(rig.CacheRoot, "ddddddddddd"); // an id-like name with our file names, but a subfolder: not ours
+        Directory.CreateDirectory(Path.Combine(nested, "sub"));
+        File.WriteAllText(Path.Combine(nested, "main.m3u8"), "x");
+        File.SetLastWriteTimeUtc(Path.Combine(nested, "main.m3u8"), old);
 
         rig.Resolver.PruneCache(maxAgeDays: 30, maxBytes: 0);
 
@@ -38,6 +45,8 @@ public class HardeningTests
         Assert.True(Directory.Exists(looksLikeAnId));
         Assert.False(Directory.Exists(ours));
         Assert.False(Directory.Exists(legacy));
+        Assert.False(Directory.Exists(browsed));
+        Assert.True(Directory.Exists(nested));
     }
 
     [Fact] // B1
