@@ -1054,6 +1054,9 @@ public sealed class TrailerResolver
 
     private long? KnownFreeBytes() => FreeBytes() is > 0 and var free ? free : null;
 
+    /// <summary>Runs just before ffmpeg is started; lets a test act in that instant.</summary>
+    internal Action<string>? BeforeStartHook { get; set; }
+
     /// <summary>Stands in for the drive query in tests.</summary>
     internal Func<long?>? FreeBytesProbe { get; set; }
 
@@ -1563,6 +1566,7 @@ public sealed class TrailerResolver
         job.Process = process;
         // Canceled, or the server is stopping, while this build waited or resolved: no ffmpeg.
         job.Cts.Token.ThrowIfCancellationRequested();
+        BeforeStartHook?.Invoke(job.VideoId);
         // Before the start: the first progress line can arrive at once, and it re-arms a timer.
         ArmWatchdogs(job, process);
 
