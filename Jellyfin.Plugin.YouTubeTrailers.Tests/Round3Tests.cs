@@ -268,9 +268,48 @@ public class Round3Tests
         Assert.Equal(0, rig.Resolver.DropRescuedBundles()); // could not be rebuilt now
         Assert.True(rig.Resolver.IsComplete("extr0000001"));
 
-        rig.Resolver.ClearNegativeCache(); // the pause is over
-        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // any next build does the deferred drop
+        rig.Resolver.ClearNegativeCache(); // the pause is over, but nothing shows yet that YouTube answers
+        Assert.False(await rig.Resolver.StartIfNeededAsync("gone0000001", None));
+        await Task.Delay(500);
+        Assert.True(rig.Resolver.IsComplete("extr0000001"));
+
+        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // a normal build works again
         Assert.True(await Rig.Eventually(() => !rig.Resolver.IsComplete("extr0000001")));
+    }
+
+    [Fact]
+    public async Task A_retry_skipped_because_of_a_pause_is_not_held_against_the_video()
+    {
+        using var rig = new Rig();
+        if (!rig.UseFakeTools()) { return; }
+        var build = rig.Resolver.StartIfNeededAsync("late0000001", None); // "unavailable" after 2 s; the other client would work
+        await Task.Delay(500);
+        rig.State.RecordFailure("r4290000001", FailureClass.BotCheck, "429", TenMinutes, rateLimited: true);
+
+        Assert.False(await build);
+        Assert.Equal(1, rig.ResolveCalls);
+        Assert.DoesNotContain(rig.Resolver.NegativeCache(), b => b.VideoId == "late0000001");
+    }
+
+    // A server that dies while the sidecar is being written leaves it cut short or empty.
+    [Theory]
+    [InlineData("{\"VideoId\":\"okay0000001\",\"Tit", true)]
+    [InlineData("", true)]
+    [InlineData("\0\0\0\0", true)]
+    [InlineData("{ \"name\": \"their app\" }", false)]
+    [InlineData("{ \"name\": \"their ap", false)]
+    public async Task A_trailer_can_be_rebuilt_over_its_own_unfinished_sidecar_only(string left, bool rebuilt)
+    {
+        using var rig = new Rig();
+        if (!rig.UseFakeTools()) { return; }
+        var dir = Path.Combine(rig.CacheRoot, "okay0000001");
+        Directory.CreateDirectory(dir);
+        var sidecar = Path.Combine(dir, "bundle.json");
+        File.WriteAllText(sidecar, left);
+
+        Assert.Equal(rebuilt, await rig.Resolver.StartIfNeededAsync("okay0000001", None));
+        if (rebuilt) { Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("okay0000001"))); }
+        else { Assert.Equal(left, File.ReadAllText(sidecar)); }
     }
 
     // 11 ── "remember failures: 0" means retry on every request, for every kind ─────

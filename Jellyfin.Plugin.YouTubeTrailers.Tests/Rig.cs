@@ -151,6 +151,7 @@ public sealed class Rig : IDisposable
         case "$id" in
           hold*) sleep 3; ok 60 not_live avc1.640028 mp4a.40.2;;
           live*) ok 0 is_live avc1.640028 mp4a.40.2;;
+          late*) [ "$alt" = yes ] && { ok 60 not_live avc1.640028 mp4a.40.2; exit 0; }; sleep 2; echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1;;
           long*) ok 36000 not_live avc1.640028 mp4a.40.2;;
           vp9o*) ok 60 not_live vp09.00.40.08 opus;;
           r429*) echo "ERROR: [youtube] $id: Unable to download webpage: HTTP Error 429: Too Many Requests" >&2; exit 1;;
