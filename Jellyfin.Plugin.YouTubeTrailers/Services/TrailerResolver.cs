@@ -195,7 +195,7 @@ public sealed class TrailerResolver
                 // uses too, so alone it only counts when it is our sidecar for this very folder.
                 if (name.StartsWith(SidecarName, StringComparison.Ordinal))
                 {
-                    if (IsOwnSidecar(file, id)) { return true; }
+                    if (name == SidecarName && IsOwnSidecar(file, id)) { return true; }
                 }
                 else if (OwnFilePattern.IsMatch(name))
                 {
@@ -212,13 +212,14 @@ public sealed class TrailerResolver
 
     /// <summary>
     /// Our sidecar for this very video. Also one cut short because the server died while
-    /// writing it (as 1.2.6.0 could leave it): ours always start with the id, and an empty
-    /// file holds nothing of anyone's. Otherwise that trailer could never be built again.
+    /// writing it (as 1.2.6.0 could leave it): ours always start with the id, and a file
+    /// that stops before it holds nothing of anyone's. Otherwise that trailer could never be built again.
     /// </summary>
     private static bool IsOwnSidecar(string file, string videoId)
     {
         var text = File.ReadAllText(file).Trim('\0', ' ', '\r', '\n');
-        return text.Length == 0 || text.StartsWith($"{{\"VideoId\":\"{videoId}\"", StringComparison.Ordinal);
+        var start = $"{{\"VideoId\":\"{videoId}\"";
+        return text.StartsWith(start, StringComparison.Ordinal) || start.StartsWith(text, StringComparison.Ordinal);
     }
 
     /// <summary>A symbolic link or junction: never followed, so nothing outside the cache directory is ever touched through one.</summary>
@@ -584,7 +585,7 @@ public sealed class TrailerResolver
     {
         // While lookups are paused nothing can be rebuilt, and a playable trailer beats a
         // better one that cannot be made. Remembered (also across a restart) and done once a
-        // normal build has succeeded again.
+        // normal lookup has succeeded again.
         if (_state.Pause.Paused)
         {
             _state.DropRescuedPending = true;
@@ -608,7 +609,7 @@ public sealed class TrailerResolver
         return dropped;
     }
 
-    /// <summary>Called when a build through the usual YouTube client has just succeeded, so the dropped ones can be rebuilt.</summary>
+    /// <summary>Called when a lookup through the usual YouTube client has just succeeded, so the dropped ones can be rebuilt.</summary>
     private void DropRescuedIfDue()
     {
         if (_state.DropRescuedPending)
@@ -979,6 +980,7 @@ public sealed class TrailerResolver
             job.Phase = JobPhases.Resolving;
             var resolved = await _tools.ResolveVideoAsync(videoId, job.Cts.Token).ConfigureAwait(false);
             var failure = resolved.Ok ? FailureClass.Other : FailureClassifier.Classify(resolved.Stderr, resolved.TimedOut);
+            if (resolved.Ok) { DropRescuedIfDue(); }
             if (!resolved.Ok && failure is FailureClass.Extractor or FailureClass.Gone && ToolRunner.CanTryAlternateClient)
             {
                 if (_state.Pause.Paused)
@@ -1799,7 +1801,6 @@ public sealed class TrailerResolver
                 if (completed)
                 {
                     // After the slot is free: this walks the cache.
-                    if (!job.Rescued) { DropRescuedIfDue(); }
                     try { EnforceCap(videoId); }
                     catch (Exception ex) { _logger.LogDebug(ex, "[YouTubeTrailers] cache limit check failed"); }
                 }

@@ -24,6 +24,8 @@ public class Round3Tests
         var theirs = Path.Combine(foreign, "bundle.json");
         File.WriteAllText(theirs, "{ \"name\": \"their app\", \"VideoId\": \"something\" }");
         File.SetLastWriteTimeUtc(theirs, Old);
+        File.WriteAllText(theirs + ".lock", string.Empty); // nor do files named after it make it ours
+        File.WriteAllText(theirs + ".tmp", string.Empty);
         // Ours, the moment a build starts: only the sidecar, naming this folder.
         var ours = Path.Combine(rig.CacheRoot, "aaaaaaaaaaa");
         Directory.CreateDirectory(ours);
@@ -263,6 +265,7 @@ public class Round3Tests
         if (!rig.UseFakeTools()) { return; }
         Assert.True(await rig.Resolver.StartIfNeededAsync("extr0000001", None));
         Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("extr0000001")));
+        Assert.True(await rig.Resolver.StartIfNeededAsync("slow0000001", None)); // looked up before the pause, still building
         rig.State.RecordFailure("r4290000001", FailureClass.BotCheck, "429", TenMinutes, rateLimited: true);
 
         Assert.Equal(0, rig.Resolver.DropRescuedBundles()); // could not be rebuilt now
@@ -270,10 +273,11 @@ public class Round3Tests
 
         rig.Resolver.ClearNegativeCache(); // the pause is over, but nothing shows yet that YouTube answers
         Assert.False(await rig.Resolver.StartIfNeededAsync("gone0000001", None));
+        Assert.True(await Rig.Eventually(() => rig.Resolver.IsComplete("slow0000001"), 20)); // says nothing about now either
         await Task.Delay(500);
         Assert.True(rig.Resolver.IsComplete("extr0000001"));
 
-        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // a normal build works again
+        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // a normal lookup works again
         Assert.True(await Rig.Eventually(() => !rig.Resolver.IsComplete("extr0000001")));
     }
 
@@ -294,6 +298,7 @@ public class Round3Tests
     // A server that dies while the sidecar is being written leaves it cut short or empty.
     [Theory]
     [InlineData("{\"VideoId\":\"okay0000001\",\"Tit", true)]
+    [InlineData("{\"VideoId\":\"okay", true)]
     [InlineData("", true)]
     [InlineData("\0\0\0\0", true)]
     [InlineData("{ \"name\": \"their app\" }", false)]
