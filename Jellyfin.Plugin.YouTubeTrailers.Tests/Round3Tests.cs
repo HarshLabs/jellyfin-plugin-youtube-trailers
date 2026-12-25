@@ -120,9 +120,17 @@ public class Round3Tests
         var dead = Path.Combine(rig.CacheRoot, "bbbbbbbbbbb");
         Directory.CreateDirectory(dead);
         File.WriteAllText(Path.Combine(dead, "main.m3u8"), "#EXTM3U\n#EXTINF:2.0,\nseg0.m4s\n");
-        File.SetLastWriteTimeUtc(Path.Combine(dead, "main.m3u8"), Old);
+        File.WriteAllText(Path.Combine(dead, "bundle.json"), "{\"VideoId\":\"bbbbbbbbbbb\"}");
+        foreach (var file in Directory.GetFiles(dead)) { File.SetLastWriteTimeUtc(file, Old); }
+        // Nothing but common file names: another program's folder can look like this.
+        var unsure = Path.Combine(rig.CacheRoot, "concert2025");
+        Directory.CreateDirectory(unsure);
+        File.WriteAllText(Path.Combine(unsure, "init.mp4"), "theirs");
+        File.SetLastWriteTimeUtc(Path.Combine(unsure, "init.mp4"), Old);
 
         rig.Resolver.ReapStrays();
+
+        Assert.True(File.Exists(Path.Combine(unsure, "init.mp4")));
 
         Assert.True(File.Exists(Path.Combine(live, "main.m3u8")));
         Assert.False(File.Exists(Path.Combine(dead, "main.m3u8")));

@@ -1970,7 +1970,13 @@ public sealed class TrailerResolver
                 }
                 // Process ids say nothing across containers, so an unfinished bundle is only
                 // removed once nothing has written to it for a while. A leftover that stays
-                // is harmless: the next request for that trailer starts it afresh.
+                // is harmless: the next request for that trailer starts it afresh. Nobody asked
+                // for this deletion, so common file names alone are not enough here.
+                var sidecar = Path.Combine(dir, SidecarName);
+                if (!File.Exists(pidFile) && !(File.Exists(sidecar) && IsOwnSidecar(sidecar, id)))
+                {
+                    continue;
+                }
                 lock (_jobsSync)
                 {
                     if (!_jobs.ContainsKey(id) && !HasEndList(id) && !WrittenWithin(dir, TimeSpan.FromMinutes(2)))
