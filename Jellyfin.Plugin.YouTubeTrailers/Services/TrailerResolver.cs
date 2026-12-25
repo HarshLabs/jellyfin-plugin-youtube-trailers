@@ -585,7 +585,7 @@ public sealed class TrailerResolver
     {
         // While lookups are paused nothing can be rebuilt, and a playable trailer beats a
         // better one that cannot be made. Remembered (also across a restart) and done once a
-        // normal lookup has succeeded again.
+        // trailer has been looked up and built normally again.
         if (_state.Pause.Paused)
         {
             _state.DropRescuedPending = true;
@@ -607,15 +607,6 @@ public sealed class TrailerResolver
             _logger.LogInformation("[YouTubeTrailers] Dropped {Count} trailer(s) built at reduced quality during a YouTube-side break; they rebuild on their next request", dropped);
         }
         return dropped;
-    }
-
-    /// <summary>Called when a lookup through the usual YouTube client has just succeeded, so the dropped ones can be rebuilt.</summary>
-    private void DropRescuedIfDue()
-    {
-        if (_state.DropRescuedPending)
-        {
-            _ = Task.Run(DropRescuedBundles);
-        }
     }
 
     /// <summary>A file of a finished bundle was asked for and is not there: check the bundle again on its next request.</summary>
@@ -978,9 +969,10 @@ public sealed class TrailerResolver
             }
 
             job.Phase = JobPhases.Resolving;
+            var afterPause = _state.DropRescuedPending; // only ever set during a pause, and that one is over
             var resolved = await _tools.ResolveVideoAsync(videoId, job.Cts.Token).ConfigureAwait(false);
             var failure = resolved.Ok ? FailureClass.Other : FailureClassifier.Classify(resolved.Stderr, resolved.TimedOut);
-            if (resolved.Ok) { DropRescuedIfDue(); }
+            job.ShowsRecovery = afterPause && resolved.Ok;
             if (!resolved.Ok && failure is FailureClass.Extractor or FailureClass.Gone && ToolRunner.CanTryAlternateClient)
             {
                 if (_state.Pause.Paused)
@@ -1801,6 +1793,7 @@ public sealed class TrailerResolver
                 if (completed)
                 {
                     // After the slot is free: this walks the cache.
+                    if (job.ShowsRecovery) { _ = Task.Run(DropRescuedBundles); }
                     try { EnforceCap(videoId); }
                     catch (Exception ex) { _logger.LogDebug(ex, "[YouTubeTrailers] cache limit check failed"); }
                 }
@@ -2426,6 +2419,8 @@ public sealed class TrailerResolver
 
         /// <summary>Resolved by the retry as another YouTube client, which may only offer a low resolution.</summary>
         public bool Rescued { get; set; }
+        /// <summary>Looked up the normal way after a pause: if it also builds, reduced-quality bundles can go.</summary>
+        public bool ShowsRecovery { get; set; }
 
         internal BuildSlots.Ticket Ticket { get; }
 

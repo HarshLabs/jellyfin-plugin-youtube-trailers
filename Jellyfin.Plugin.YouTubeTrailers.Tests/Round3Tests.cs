@@ -277,7 +277,7 @@ public class Round3Tests
         await Task.Delay(500);
         Assert.True(rig.Resolver.IsComplete("extr0000001"));
 
-        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // a normal lookup works again
+        Assert.True(await rig.Resolver.StartIfNeededAsync("okay0000001", None)); // a normal build works again
         Assert.True(await Rig.Eventually(() => !rig.Resolver.IsComplete("extr0000001")));
     }
 
