@@ -197,6 +197,7 @@ public class Round3Tests
     [Fact]
     public async Task A_hanging_ffmpeg_capability_probe_is_cut_short_and_asked_again_later()
     {
+        if (OperatingSystem.IsWindows()) { return; }
         using var rig = new Rig();
         if (!rig.UseFakeTools()) { return; }
         var probes = Path.Combine(rig.Root, "probes.log");

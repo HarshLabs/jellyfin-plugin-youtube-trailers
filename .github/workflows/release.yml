@@ -189,7 +189,7 @@ jobs:
       # download what it names, so it must never point at files that are not there yet, or
       # never will be because a later step failed.
       - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
@@ -199,7 +199,7 @@ jobs:
           fail_on_unmatched_files: true
 
       - name: Update manifest.json on main
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           CHANGELOG: ${{ steps.version.outputs.changelog }}
         run: |

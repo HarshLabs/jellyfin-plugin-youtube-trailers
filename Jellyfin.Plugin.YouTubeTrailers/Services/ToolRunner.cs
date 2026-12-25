@@ -101,6 +101,12 @@ public sealed class ToolRunner
         return probe.IsCompletedSuccessfully ? probe.Result : new JsRuntime(null, null);
     }
 
+    /// <summary>False until the first probe has an answer; nothing should be claimed before that.</summary>
+    private bool JsRuntimeKnown
+    {
+        get { lock (_jsSync) { return _jsProbe is { IsCompletedSuccessfully: true }; } }
+    }
+
     private static async Task<JsRuntime> ProbeJsRuntimeAsync()
     {
         var deno = await ProbeVersionAsync("deno", ["--version"], TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
@@ -158,7 +164,7 @@ public sealed class ToolRunner
         var notes = new List<string>();
         var cfg = Plugin.Instance?.Configuration;
         var js = DetectedJsRuntime();
-        notes.Add(js.Name switch
+        if (JsRuntimeKnown) notes.Add(js.Name switch
         {
             "deno" => $"JavaScript runtime for yt-dlp: {js.Version}.",
             "node" => $"JavaScript runtime found: Node.js {js.Version}. It is used when a lookup fails the way a YouTube change does and is tried again; using it for every lookup would make every new trailer slower to start. yt-dlp uses deno by itself if you install that instead.",

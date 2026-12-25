@@ -259,6 +259,10 @@ public class PipelineTests
         var orphan = Process.Start(new ProcessStartInfo(rig.Config.FfmpegPath) { ArgumentList = { "-i", "http://fake.invalid/stal/v" }, WorkingDirectory = dir })!;
         await Task.Delay(300);
         File.WriteAllText(Path.Combine(dir, "build.pid"), $"{orphan.Id}\n{orphan.StartTime.ToUniversalTime().Ticks}");
+        foreach (var file in Directory.GetFiles(dir))
+        {
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(-10)); // nothing has written here for a while
+        }
         var finished = rig.WriteBundle("bbbbbbbbbbb");
         // A stale pid file that now points at an unrelated process must not get that process killed.
         File.WriteAllText(Path.Combine(finished, "build.pid"), $"{Environment.ProcessId}\n123");

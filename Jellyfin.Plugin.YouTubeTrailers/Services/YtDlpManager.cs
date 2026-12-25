@@ -128,8 +128,35 @@ public sealed class YtDlpManager
         {
             return configured;
         }
-        return File.Exists(ManagedPath) ? ManagedPath : null;
+        if (File.Exists(ManagedPath))
+        {
+            return ManagedPath;
+        }
+        // The server must never be without a yt-dlp. The managed copy is absent for an instant
+        // during every update (between two renames), and for good if the server dies right
+        // there: the copy it was replacing is still on disk. On 32-bit ARM the single file
+        // that 1.2.6.0 installed keeps serving until the unpacked build is in place.
+        foreach (var standIn in StandIns())
+        {
+            if (File.Exists(standIn))
+            {
+                return standIn;
+            }
+        }
+        return null;
     }
+
+    private IEnumerable<string> StandIns()
+    {
+        yield return Exe(Unit(".prev"));
+        if (Zipped)
+        {
+            yield return Path.Combine(BinDir, "yt-dlp");
+        }
+    }
+
+    /// <summary>Whether a resolved path is a stand-in for the managed copy rather than the copy in use by choice.</summary>
+    public bool IsStandIn(string path) => path != ManagedPath && StandIns().Contains(path);
 
     public bool HasUsable => Resolve() is not null;
 
@@ -249,8 +276,18 @@ public sealed class YtDlpManager
             else if (replacing && kind != UpdateKind.Manual && Canary is not null)
             {
                 var fresh = await RunCanaryAsync(stagedExe, ct).ConfigureAwait(false);
-                if (fresh == CanaryResult.Fail
-                    && await RunCanaryAsync(ManagedPath, ct).ConfigureAwait(false) == CanaryResult.Pass)
+                var installed = fresh == CanaryResult.Fail
+                    ? await RunCanaryAsync(ManagedPath, ct).ConfigureAwait(false)
+                    : CanaryResult.Pass;
+                if (fresh == CanaryResult.Fail && installed == CanaryResult.Inconclusive)
+                {
+                    // The candidate demonstrably failed; nothing was shown about the installed
+                    // copy. That is no reason to swap, whatever started this update (a
+                    // self-heal comes round again within the hour). Not a refusal either.
+                    _logger.LogInformation("[YouTubeTrailers] yt-dlp {Tag} failed its test lookup and the installed copy could not be tested; will try again later", tag);
+                    return (false, $"yt-dlp {tag} failed its test lookup and the installed copy could not be tested; will try again later.");
+                }
+                if (fresh == CanaryResult.Fail && installed == CanaryResult.Pass)
                 {
                     _state.YtDlp.RejectedVersion = tag;
                     _state.YtDlp.RejectedUtc = UtcNow();
@@ -374,7 +411,15 @@ public sealed class YtDlpManager
             var bad = Unit(".bad");
             DeleteUnit(bad);
             Move(Unit(string.Empty), bad);
-            Move(Unit(".prev"), Unit(string.Empty));
+            try
+            {
+                Move(Unit(".prev"), Unit(string.Empty));
+            }
+            catch
+            {
+                Move(bad, Unit(string.Empty)); // never leave the server without a yt-dlp
+                throw;
+            }
             DeleteUnit(bad);
             _state.YtDlp.RolledBackFrom = installed;
             _state.Touch();
@@ -591,7 +636,33 @@ public sealed class YtDlpManager
     public async Task EnsureAsync(CancellationToken ct)
     {
         var cfg = Plugin.Instance?.Configuration;
-        if (cfg is null || !cfg.ManageYtDlp || HasUsable)
+        if (cfg is null || !cfg.ManageYtDlp)
+        {
+            return;
+        }
+        // Start-up repair: an update that died between its two renames left the previous copy
+        // and nothing in place. Put it back; the update check that follows does the rest.
+        if (!UsingConfigured && !File.Exists(ManagedPath) && Exists(Unit(".prev")))
+        {
+            await _downloadLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!File.Exists(ManagedPath) && Exists(Unit(".prev")))
+                {
+                    Move(Unit(".prev"), Unit(string.Empty));
+                    _logger.LogWarning("[YouTubeTrailers] The managed yt-dlp was missing; restored the previous copy");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "[YouTubeTrailers] could not restore the previous yt-dlp");
+            }
+            finally
+            {
+                _downloadLock.Release();
+            }
+        }
+        if (HasUsable)
         {
             return;
         }

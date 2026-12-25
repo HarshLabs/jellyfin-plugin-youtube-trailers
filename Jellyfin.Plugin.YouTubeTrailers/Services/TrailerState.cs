@@ -85,7 +85,8 @@ public sealed class TrailerState
             var now = UtcNow();
             _data.Marks.TryGetValue(videoId, out var previous);
             var strikes = previous is not null && previous.Class == failureClass ? previous.Strikes + 1 : 1;
-            var ttl = failureClass switch
+            // "Remember failures: 0" is documented as "retry on every request", for every kind.
+            var ttl = defaultTtl <= TimeSpan.Zero ? TimeSpan.Zero : failureClass switch
             {
                 FailureClass.Gone or FailureClass.Restricted => RepeatLadder[Math.Min(strikes, RepeatLadder.Length) - 1],
                 FailureClass.TooLong or FailureClass.Codec => TimeSpan.FromHours(24),
@@ -257,6 +258,13 @@ public sealed class TrailerState
         }
     }
 
+    /// <summary>Bundles built at reduced quality are waiting to be dropped once lookups are no longer paused.</summary>
+    public bool DropRescuedPending
+    {
+        get { lock (_sync) { return _data.DropRescuedPending; } }
+        set { lock (_sync) { if (_data.DropRescuedPending != value) { _data.DropRescuedPending = value; Dirty(); } } }
+    }
+
     /// <summary>Whether a release was refused recently enough to still be skipped by routine updates.</summary>
     public bool IsRejected(string version, DateTime nowUtc)
     {
@@ -372,5 +380,6 @@ public sealed class TrailerState
         public Dictionary<FailureClass, long> Failed { get; set; } = [];
         public YtDlpRecord YtDlp { get; set; } = new();
         public string? YtDlpFingerprint { get; set; }
+        public bool DropRescuedPending { get; set; }
     }
 }
