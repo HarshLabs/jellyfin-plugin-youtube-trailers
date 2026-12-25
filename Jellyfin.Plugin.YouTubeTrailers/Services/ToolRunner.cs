@@ -78,7 +78,7 @@ public sealed class ToolRunner
 
     /// <summary>
     /// Which JavaScript runtime is installed, looked up at most every six hours and never on
-    /// a request's path: callers get the last answer (none, until the first probe finishes).
+    /// a request's path: callers get the last answer (null while there is none yet; claim nothing then).
     ///
     /// yt-dlp needs one for YouTube's full set of clients; without it it falls back to a
     /// limited mode it calls deprecated. It uses deno by itself when deno is on the PATH.
@@ -86,25 +86,18 @@ public sealed class ToolRunner
     /// extractor-class failure does when only node is found (see <see cref="ResolveVideoAsync"/>).
     /// The plugin never downloads a runtime.
     /// </summary>
-    public JsRuntime DetectedJsRuntime()
+    public JsRuntime? DetectedJsRuntime()
     {
-        Task<JsRuntime> probe;
         lock (_jsSync)
         {
+            var answer = _jsProbe is { IsCompletedSuccessfully: true } ? _jsProbe.Result : null;
             if (_jsProbe is null || (_jsProbe.IsCompleted && DateTime.UtcNow - _jsProbedUtc > TimeSpan.FromHours(6)))
             {
                 _jsProbedUtc = DateTime.UtcNow;
                 _jsProbe = Task.Run(ProbeJsRuntimeAsync);
             }
-            probe = _jsProbe;
+            return answer;
         }
-        return probe.IsCompletedSuccessfully ? probe.Result : new JsRuntime(null, null);
-    }
-
-    /// <summary>False until the first probe has an answer; nothing should be claimed before that.</summary>
-    private bool JsRuntimeKnown
-    {
-        get { lock (_jsSync) { return _jsProbe is { IsCompletedSuccessfully: true }; } }
     }
 
     private static async Task<JsRuntime> ProbeJsRuntimeAsync()
@@ -163,8 +156,7 @@ public sealed class ToolRunner
     {
         var notes = new List<string>();
         var cfg = Plugin.Instance?.Configuration;
-        var js = DetectedJsRuntime();
-        if (JsRuntimeKnown) notes.Add(js.Name switch
+        if (DetectedJsRuntime() is { } js) notes.Add(js.Name switch
         {
             "deno" => $"JavaScript runtime for yt-dlp: {js.Version}.",
             "node" => $"JavaScript runtime found: Node.js {js.Version}. It is used when a lookup fails the way a YouTube change does and is tried again; using it for every lookup would make every new trailer slower to start. yt-dlp uses deno by itself if you install that instead.",
@@ -479,7 +471,7 @@ public sealed class ToolRunner
             // measured on a 4-core server, a lookup with Node.js took 12.4 s against 6.0 to
             // 6.8 s without (yt-dlp then asks two YouTube clients and solves their JavaScript
             // challenges), so naming it on every lookup would make every cold trailer slower.
-            if (DetectedJsRuntime().Name == "node"
+            if (DetectedJsRuntime()?.Name == "node"
                 && cfg?.YtDlpArguments?.Contains("js-runtimes", StringComparison.OrdinalIgnoreCase) != true)
             {
                 args.Add("--js-runtimes");
